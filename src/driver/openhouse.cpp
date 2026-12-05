@@ -2,14 +2,22 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#else
+#include <fcntl.h>
+#include <signal.h>
+#include <sys/mman.h>
+#include <unistd.h>
 #endif
 
+#include <atomic>
+#include <cerrno>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
 
 #include "../common/openhouse_room.h"
 #include "net.h"
+#include "platform.h"
 #include "sync.h"
 
 // openhouse's room from its shared memory, if it's there and alive. A seqlock: the copy is kept only if no write
@@ -46,9 +54,34 @@ static bool ReadRoom(openhouse_room &out, double now) {
   CloseHandle(p);
   return alive;
 #else
-  (void)out;
-  (void)now;
-  return false;
+  // POSIX shared memory, as openhouse_room.h describes it: /dev/shm/openhouse-room-<uid>
+  char name[80];
+  snprintf(name, sizeof name, "%s%d", OPENHOUSE_ROOM_PATH_PREFIX, (int)getuid());
+  int fd = shm_open(name, O_RDONLY | O_CLOEXEC, 0);
+  if (fd < 0) return false;
+  const openhouse_room *r =
+      (const openhouse_room *)mmap(nullptr, sizeof(openhouse_room), PROT_READ, MAP_SHARED, fd, 0);
+  close(fd);  // the mapping keeps it
+  if (r == MAP_FAILED) return false;
+  volatile uint32_t *seq = (volatile uint32_t *)&r->seq;
+  bool ok = false;
+  for (int tries = 0; tries < 8 && !ok; tries++) {
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    const uint32_t s = *seq;
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (s & 1) { CpuPause(); continue; }
+    memcpy(&out, (const void *)r, sizeof out);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    ok = *seq == s;
+  }
+  munmap((void *)r, sizeof *r);
+  if (!ok || out.magic != OPENHOUSE_ROOM_MAGIC || out.version != OPENHOUSE_ROOM_VERSION) return false;
+  out.room[sizeof out.room - 1] = 0;
+  // beat: CLOCK_MONOTONIC seconds here too, as QpcNow
+  if (out.beat == 0 || now - out.beat >= 2.0 || out.pid <= 0) return false;
+  if (out.pid == (int)getpid()) return true;
+  // openhouse runs in vrserver like us; a pid of another process must still be alive
+  return kill(out.pid, 0) == 0 || errno == EPERM;  // EPERM: it is there, not ours to signal
 #endif
 }
 

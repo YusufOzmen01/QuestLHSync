@@ -1,7 +1,16 @@
+#ifdef _WIN32
 #include <winsock2.h>
 #include <windows.h>
 #include <setupapi.h>
 #include <shlobj.h>
+#else
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <sys/types.h>
+#include <unistd.h>
+#endif
 
 #include "gravity.h"
 
@@ -9,6 +18,7 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
@@ -17,12 +27,15 @@
 
 #include "json.h"
 #include "net.h"
+#include "platform.h"
 
+#ifdef _WIN32
 extern "C" {
 void __stdcall HidD_GetHidGuid(GUID *guid);
 BOOLEAN __stdcall HidD_GetSerialNumberString(HANDLE device, PVOID buffer, ULONG length);
 BOOLEAN __stdcall HidD_SetNumInputBuffers(HANDLE device, ULONG n);
 }
+#endif
 
 namespace {
 constexpr double kKeepS = 20;                      // s of IMU samples and poses kept
@@ -77,7 +90,7 @@ std::string Fmt(const char *fmt, ...) {
 std::string Now() {
   time_t t = time(nullptr);
   struct tm tm;
-  localtime_s(&tm, &t);
+  LocalTime(&t, &tm);
   char b[32];
   strftime(b, sizeof b, "%Y-%m-%d %H:%M:%S", &tm);
   return b;
@@ -163,11 +176,19 @@ double Interp(const std::vector<double> &t, const std::vector<double> &v, double
 
 Gravity::Gravity(std::string dir, LogFn log, bool live) : dir_(std::move(dir)), log_(std::move(log)), live_(live) {
   // SteamVR's config folder: each lighthouse device's config, with its IMU calibration
+#ifdef _WIN32
   PWSTR p = nullptr;
   std::filesystem::path paths;
   if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &p)))
     paths = std::filesystem::path(p) / "openvr" / "openvrpaths.vrpath";
   CoTaskMemFree(p);
+#else
+  const char *xdg = getenv("XDG_CONFIG_HOME"), *home = getenv("HOME");
+  std::filesystem::path paths =
+      xdg && *xdg ? std::filesystem::path(xdg) / "openvr" / "openvrpaths.vrpath"
+                  : home && *home ? std::filesystem::path(home) / ".config" / "openvr" / "openvrpaths.vrpath"
+                                  : std::filesystem::path();
+#endif
   std::string text;
   JVal root;
   if (ReadText(paths.string(), text) && JParse(text, root))
@@ -232,14 +253,15 @@ bool Gravity::LoadConfig(Dev &d) {
 }
 
 // the receiver's HID interface: Valve's (vid_28de) whose serial is the receiver's
-bool Gravity::FindPath(const std::string &receiver, std::wstring &path) {
+bool Gravity::FindPath(const std::string &receiver, std::string &path) {
+  bool found = false;
+#ifdef _WIN32
   GUID guid;
   HidD_GetHidGuid(&guid);
   HDEVINFO set = SetupDiGetClassDevsW(&guid, nullptr, nullptr, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
   if (set == INVALID_HANDLE_VALUE) return false;
   std::wstring want(receiver.begin(), receiver.end());
   SP_DEVICE_INTERFACE_DATA ifd{sizeof ifd};
-  bool found = false;
   for (DWORD i = 0; !found && SetupDiEnumDeviceInterfaces(set, nullptr, &guid, i, &ifd); i++) {
     DWORD need = 0;
     SetupDiGetDeviceInterfaceDetailW(set, &ifd, nullptr, 0, &need, nullptr);
@@ -254,10 +276,38 @@ bool Gravity::FindPath(const std::string &receiver, std::wstring &path) {
     HANDLE h = CreateFileW(p.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
     if (h == INVALID_HANDLE_VALUE) continue;
     wchar_t sn[128] = L"";
-    if (HidD_GetSerialNumberString(h, sn, sizeof sn) && want == sn) { path = p; found = true; }
+    if (HidD_GetSerialNumberString(h, sn, sizeof sn) && want == sn) { path.assign(p.begin(), p.end()); found = true; }
     CloseHandle(h);
   }
   SetupDiDestroyDeviceInfoList(set);
+#else
+  // the same on Linux: the hidraw node of the Valve receiver whose USB serial is the receiver's
+  DIR *d = opendir("/sys/class/hidraw");
+  if (!d) return false;
+  dirent *e;
+  while (!found && (e = readdir(d))) {
+    if (strncmp(e->d_name, "hidraw", 6) != 0) continue;
+    char dev[512], real[768], up[800], up2[800], sp[896], sn[128] = "";
+    snprintf(dev, sizeof dev, "/sys/class/hidraw/%s/device", e->d_name);
+    if (!realpath(dev, real)) continue;
+    // the HID device's directory is "<bus>:<vid>:<pid>.<n>": only USB (0003) Valve receivers (0028DE)
+    const char *base = strrchr(real, '/');
+    if (!base || strncmp(base + 1, "0003:0028DE:", 11) != 0) continue;
+    // the USB device's serial is two levels up: the interface's directory, then the device's
+    snprintf(up, sizeof up, "%s/../..", real);
+    if (!realpath(up, up2)) continue;
+    snprintf(sp, sizeof sp, "%s/serial", up2);
+    if (FILE *f = fopen(sp, "r")) {
+      if (fgets(sn, sizeof sn, f)) sn[strcspn(sn, "\r\n")] = 0;
+      fclose(f);
+      if (receiver == sn) {
+        path = std::string("/dev/") + e->d_name;
+        found = true;
+      }
+    }
+  }
+  closedir(d);
+#endif
   return found;
 }
 
@@ -267,16 +317,41 @@ bool Gravity::FindPath(const std::string &receiver, std::wstring &path) {
 // The sample's time: the packet's two bytes and its own, the top 24 bits of the device's 48 MHz clock. libsurvive's
 // driver_vive.c (survive_handle_watchman, handle_watchman_v2, read_imu_data).
 void Gravity::ReadLoop(std::string receiver, Reader *rd) {
-  std::wstring path;
-  HANDLE h = INVALID_HANDLE_VALUE;
-  if (FindPath(receiver, path))
-    h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
-                    FILE_FLAG_OVERLAPPED, nullptr);
+  std::string path;
+  if (!FindPath(receiver, path)) { rd->done = true; return; }
+#ifdef _WIN32
+  std::wstring wp(path.begin(), path.end());
+  HANDLE h = CreateFileW(wp.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                         FILE_FLAG_OVERLAPPED, nullptr);
   if (h == INVALID_HANDLE_VALUE) { rd->done = true; return; }
   HidD_SetNumInputBuffers(h, 512);
   OVERLAPPED ov{};
   ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+#else
+  int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+  if (fd < 0) { rd->done = true; return; }
+#endif
   unsigned char r[512];
+  // one report's IMU samples, whichever read got it
+  auto consume = [&](const unsigned char *rep, size_t n) {
+    double t = QpcNow();
+    if (n < 2 || (rep[0] != 0x23 && rep[0] != 0x24)) return;
+    for (size_t off : {size_t(1), size_t(30)}) {
+      if (off == 30 && rep[0] != 0x24) break;
+      if (off + 3 > n) break;
+      const unsigned char *p = rep + off;
+      size_t size = p[1];
+      if (size < 15 || off + 3 + size - 1 > n) continue;
+      const unsigned char *pay = p + 3;
+      if (!(pay[0] & 0x80)) continue;
+      int16_t v[6];
+      for (int i = 0; i < 6; i++) v[i] = (int16_t)(pay[2 + 2 * i] | (pay[3 + 2 * i] << 8));
+      uint32_t tick = (uint32_t)p[0] << 24 | (uint32_t)p[2] << 16 | (uint32_t)pay[1] << 8;
+      OnImu(receiver, t, tick, v, v + 3);
+      rd->n++;
+    }
+  };
+#ifdef _WIN32
   while (run_ && enabled_ && !rd->stop) {
     ResetEvent(ov.hEvent);
     DWORD n = 0;
@@ -289,32 +364,38 @@ void Gravity::ReadLoop(std::string receiver, Reader *rd) {
       }
       if (!GetOverlappedResult(h, &ov, &n, FALSE)) break;
     }
-    double t = QpcNow();
-    if (n < 2 || (r[0] != 0x23 && r[0] != 0x24)) continue;
-    for (size_t off : {size_t(1), size_t(30)}) {
-      if (off == 30 && r[0] != 0x24) break;
-      if (off + 3 > n) break;
-      const unsigned char *p = r + off;
-      size_t size = p[1];
-      if (size < 15 || off + 3 + size - 1 > n) continue;
-      const unsigned char *pay = p + 3;
-      if (!(pay[0] & 0x80)) continue;
-      int16_t v[6];
-      for (int i = 0; i < 6; i++) v[i] = (int16_t)(pay[2 + 2 * i] | (pay[3 + 2 * i] << 8));
-      uint32_t tick = (uint32_t)p[0] << 24 | (uint32_t)p[2] << 16 | (uint32_t)pay[1] << 8;
-      OnImu(receiver, t, tick, v, v + 3);
-      rd->n++;
-    }
+    consume(r, n);
   }
   CancelIoEx(h, nullptr);
   CloseHandle(ov.hEvent);
   CloseHandle(h);
+#else
+  // hidraw gives every open file its own queue of reports (each report is appended to each open one), so this reads
+  // alongside SteamVR's own reader of the receiver without taking from it
+  while (run_ && enabled_ && !rd->stop) {
+    struct pollfd p{fd, POLLIN, 0};
+    int pr = poll(&p, 1, 200);
+    if (pr < 0) {
+      if (errno == EINTR) continue;
+      break;
+    }
+    if (pr == 0) continue;
+    ssize_t n = read(fd, r, sizeof r);
+    if (n < 0) {
+      if (errno == EINTR || errno == EAGAIN) continue;
+      break;
+    }
+    if (n == 0) break;
+    consume(r, (size_t)n);
+  }
+  close(fd);
+#endif
   rd->done = true;
 }
 
 void Gravity::Worker() {
   while (run_) {
-    Sleep(250);
+    SleepMs(250);
     if (config_dir_.empty()) continue;
     Process(QpcNow());
   }
@@ -585,7 +666,7 @@ void Gravity::Process(double now) {
   if (live_) {
     for (auto it = readers_.begin(); it != readers_.end();) {
       Reader &rd = *it->second;
-      if (!want.count(it->first) || !enabled_) rd.stop = true;
+      if (!want.count(it->first) || !enabled_ || !reader_on_.load()) rd.stop = true;
       if (!rd.done) { ++it; continue; }
       rd.th.join();
       if (rd.n == 0 && run_ && enabled_ && !fails_[it->first]++)
@@ -593,7 +674,7 @@ void Gravity::Process(double now) {
       retry_[it->first] = now + 10;
       it = readers_.erase(it);
     }
-    if (enabled_)
+    if (enabled_ && reader_on_.load())
       for (const std::string &rc : want)
         if (!readers_.count(rc) && now >= retry_[rc]) {
           auto rd = std::make_unique<Reader>();
@@ -831,7 +912,7 @@ void Gravity::Report(double now) {
 void Gravity::Load() {
   std::string text;
   JVal root;
-  if (!ReadText(dir_ + "\\gravity.json", text) || !JParse(text, root)) return;
+  if (!ReadText((std::filesystem::path(dir_) / "gravity.json").string(), text) || !JParse(text, root)) return;
   const JVal *offs = root.get("offsets");
   if (!offs || offs->t != JVal::Obj) return;
   for (auto &kv : offs->o) {
@@ -857,12 +938,16 @@ void Gravity::Save() {
     first = false;
   }
   s += "\n }\n}\n";
-  std::string path = dir_ + "\\gravity.json", tmp = path + ".tmp";
+  std::string path = (std::filesystem::path(dir_) / "gravity.json").string(), tmp = path + ".tmp";
   FILE *f = fopen(tmp.c_str(), "wb");
   if (!f) return;
   fwrite(s.data(), 1, s.size(), f);
   fclose(f);
+#ifdef _WIN32
   MoveFileExA(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING);
+#else
+  std::rename(tmp.c_str(), path.c_str());
+#endif
 }
 
 bool Gravity::Step(const Ref &ref, bool &on, M3 &tilt) {

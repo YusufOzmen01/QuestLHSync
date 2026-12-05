@@ -3,19 +3,30 @@
 // flashes seen by the tracking cameras; this driver solves the 4-DOF lighthouse -> headset transform (sync.cpp) and
 // applies it to every lighthouse-tracked device (trackers, controllers, base stations).
 //
-// Hooks IVRServerDriverHost::TrackedDevicePoseUpdated (MinHook on the function, so every driver's calls go
-// through it): lighthouse devices get the transform prepended to their WorldFromDriver, and the HMD's own poses
-// (any streamer's) feed the solver with their exact times. Status and commands for the dashboard overlay
-// (QuestLHSync.exe, launched from here) go through the shared memory in qlhs_status.h.
+// Hooks IVRServerDriverHost::TrackedDevicePoseUpdated (MinHook on the function on Windows, its vtable slot patched
+// on Linux, so every driver's calls go through it): lighthouse devices get the transform prepended to their
+// WorldFromDriver, and the HMD's own poses (any streamer's) feed the solver with their exact times. Status and
+// commands for the dashboard overlay (QuestLHSync.exe, launched from here) go through the shared memory in
+// qlhs_status.h.
+#ifdef _WIN32
 #include <winsock2.h>
 #include <windows.h>
 #include <shlobj.h>
+#else
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cctype>
 #include <cstdarg>
 #include <cstdio>
+#include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <filesystem>
@@ -27,11 +38,14 @@
 #include <vector>
 
 #include "../common/qlhs_status.h"
-#include "MinHook.h"
 #include "gravity.h"
 #include "net.h"
 #include "openhouse.h"
 #include "openvr_driver.h"
+#include "platform.h"
+#ifdef _WIN32
+#include "MinHook.h"
+#endif
 #include "relations.h"
 #include "sync.h"
 
@@ -53,7 +67,7 @@ static void Log(const std::string &s) {
   if (g_logf) {
     time_t t = time(nullptr);
     struct tm tm;
-    localtime_s(&tm, &t);
+    LocalTime(&t, &tm);
     char b[32];
     strftime(b, sizeof b, "%Y-%m-%d %H:%M:%S", &tm);
     fprintf(g_logf, "%s %s\n", b, s.c_str());
@@ -72,10 +86,16 @@ static std::string Fmt(const char *fmt, ...) {
 }
 
 static std::string DataDir() {
-  PWSTR p = nullptr;
   std::filesystem::path d;
+#ifdef _WIN32
+  PWSTR p = nullptr;
   if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &p))) d = std::filesystem::path(p) / "QuestLHSync";
   CoTaskMemFree(p);
+#else
+  const char *xdg = getenv("XDG_DATA_HOME"), *home = getenv("HOME");
+  d = std::filesystem::path(xdg && *xdg ? xdg : (home && *home ? std::string(home) + "/.local/share" : ".")) /
+      "QuestLHSync";
+#endif
   std::error_code ec;
   std::filesystem::create_directories(d, ec);
   return d.string();
@@ -100,7 +120,7 @@ static bool ReadXf(Xf &x) {
   static thread_local Xf last{};
   for (int i = 0; i < 64; i++) {
     uint32_t s = g_xf_seq.load(std::memory_order_acquire);
-    if (s & 1) { YieldProcessor(); continue; }
+    if (s & 1) { CpuPause(); continue; }
     Xf c = g_xf_buf;
     std::atomic_thread_fence(std::memory_order_acquire);
     if (g_xf_seq.load(std::memory_order_acquire) == s) { last = c; break; }
@@ -217,7 +237,38 @@ static bool Apply(uint32_t id, vr::DriverPose_t &p) {
 
 using PoseFn = void (*)(void *, uint32_t, const vr::DriverPose_t &, uint32_t);
 static PoseFn g_orig[2];
-static void *g_target[2], *g_detour[2];
+static void *g_detour[2];
+#ifdef _WIN32
+static void *g_target[2];
+#else
+// Linux: the vtable slot itself is patched, not the function's code. The slot sits in vrserver's read-only-after-
+// relocation data (.data.rel.ro): its page is made writable for the swap and read-only again. Every driver calls
+// through the vtable, so every call goes through the detour, as hooking the function does.
+static void **g_slot[2];
+static bool PatchSlot(void **slot, void *detour, void **orig) {
+  long ps = sysconf(_SC_PAGESIZE);
+  uintptr_t a = (uintptr_t)slot, page = a & ~(uintptr_t)(ps - 1);
+  int origp = PROT_READ;
+  if (FILE *f = fopen("/proc/self/maps", "r")) {
+    char line[512];
+    while (fgets(line, sizeof line, f)) {
+      unsigned long lo, hi;
+      char perms[8];
+      if (sscanf(line, "%lx-%lx %4s", &lo, &hi, perms) == 3 && lo <= page && page < hi) {
+        origp = (perms[0] == 'r' ? PROT_READ : 0) | (perms[1] == 'w' ? PROT_WRITE : 0) |
+                (perms[2] == 'x' ? PROT_EXEC : 0);
+        break;
+      }
+    }
+    fclose(f);
+  }
+  if (mprotect((void *)page, (size_t)ps, origp | PROT_WRITE) != 0) return false;
+  void *old = (void *)__atomic_exchange_n(slot, detour, __ATOMIC_SEQ_CST);
+  mprotect((void *)page, (size_t)ps, origp);
+  if (orig) *orig = old;
+  return true;
+}
+#endif
 
 template <int I>
 static void Detour(void *self, uint32_t id, const vr::DriverPose_t &pose, uint32_t size) {
@@ -232,6 +283,7 @@ static void HookHost(const char *version, int i, void *detour) {
   vr::EVRInitError err = vr::VRInitError_None;
   void *host = vr::VRDriverContext()->GetGenericInterface(version, &err);
   if (!host) { Log(Fmt("no %s", version)); return; }
+#ifdef _WIN32
   void *fn = (*(void ***)host)[1];
   for (int j = 0; j < 2; j++)
     if (g_target[j] == fn) { Log(Fmt("%s shares the hooked function", version)); return; }
@@ -240,6 +292,16 @@ static void HookHost(const char *version, int i, void *detour) {
     return;
   }
   g_target[i] = fn;
+#else
+  void **slot = &(*(void ***)host)[1];
+  for (int j = 0; j < 2; j++)
+    if (g_slot[j] == slot) { Log(Fmt("%s shares the hooked slot", version)); return; }
+  if (!PatchSlot(slot, detour, (void **)&g_orig[i])) {
+    Log(Fmt("hooking %s failed", version));
+    return;
+  }
+  g_slot[i] = slot;
+#endif
   g_detour[i] = detour;
   Log(Fmt("hooked %s::TrackedDevicePoseUpdated", version));
 }
@@ -249,6 +311,7 @@ static void HookHost(const char *version, int i, void *detour) {
 // it out would take theirs with it
 static void UnhookHost() {
   for (int j = 0; j < 2; j++) {
+#ifdef _WIN32
     if (!g_target[j]) continue;
     auto *p = (const uint8_t *)g_target[j];
     const uint8_t *relay = p[0] == 0xE9 ? p + 5 + *(const int32_t *)(p + 1) : nullptr;
@@ -259,6 +322,17 @@ static void UnhookHost() {
     } else {
       Log("another driver hooked SteamVR's pose updates after QuestLHSync: its hook stays, passing poses on untouched");
     }
+#else
+    if (!g_slot[j]) continue;
+    void **slot = g_slot[j];
+    g_slot[j] = nullptr;  // claimed: an entry sharing the slot sees it gone and leaves it
+    if (*slot == g_detour[j]) {
+      PatchSlot(slot, (void *)g_orig[j], nullptr);
+      Log("pose hook taken out");
+    } else {
+      Log("another driver hooked SteamVR's pose updates after QuestLHSync: its hook stays, passing poses on untouched");
+    }
+#endif
   }
 }
 
@@ -270,7 +344,7 @@ static void PushStatusLog(const std::string &s) {
   std::lock_guard<std::mutex> g(g_stlog_m);
   time_t t = time(nullptr);
   struct tm tm;
-  localtime_s(&tm, &t);
+  LocalTime(&t, &tm);
   char b[16];
   strftime(b, sizeof b, "%H:%M:%S", &tm);
   g_pending_log.push_back(std::string(b) + "  " + s);
@@ -307,19 +381,36 @@ class Provider : public vr::IServerTrackedDeviceProvider {
     dir_ = DataDir();
     {
       std::lock_guard<std::mutex> g(g_log_m);
-      std::string lp = dir_ + "\\questlhsync.log";
+      std::string lp = (std::filesystem::path(dir_) / "questlhsync.log").string();
       std::error_code ec;
       if (std::filesystem::file_size(lp, ec) > (2 << 20)) std::filesystem::rename(lp, lp + ".old", ec);
       g_logf = fopen(lp.c_str(), "a");
     }
+#ifdef _WIN32
     map_ = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(QlhsStatus), QLHS_SHM_NAME);
     if (map_) g_st = (QlhsStatus *)MapViewOfFile(map_, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(QlhsStatus));
+#else
+    {
+      // the dashboard app reads the status from here (QuestLHSync.exe on Windows, QuestLHSync on Linux); the
+      // driver works without it
+      char name[64];
+      snprintf(name, sizeof name, QLHS_SHM_NAME_FMT, (int)getuid());
+      int fd = shm_open(name, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+      if (fd >= 0 && ftruncate(fd, sizeof(QlhsStatus)) == 0) {
+        void *p = mmap(nullptr, sizeof(QlhsStatus), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        close(fd);
+        if (p != MAP_FAILED) g_st = (QlhsStatus *)p;
+      } else if (fd >= 0) {
+        close(fd);
+      }
+    }
+#endif
     if (g_st) {
       memset((void *)g_st, 0, sizeof(QlhsStatus));
       g_st->version = QLHS_VERSION;
       g_st->magic = QLHS_MAGIC;
     }
-    Log("QuestLHSync " QLHS_RELEASE " driver starting, data in %LOCALAPPDATA%\\QuestLHSync");
+    Log(Fmt("QuestLHSync " QLHS_RELEASE " driver starting, data in %s", dir_.c_str()));
     SyncConfig cfg;
     cfg.dir = dir_;
     cfg.per_headset = true;
@@ -327,13 +418,16 @@ class Provider : public vr::IServerTrackedDeviceProvider {
     g_gravity = std::make_unique<Gravity>(dir_, [](const std::string &s) { Log(s); });
     g_gravity->SetRecord([](double t, const std::string &s) { if (g_sync) g_sync->Rec(t, "%s", s.c_str()); });
     g_rel = std::make_unique<Relations>(dir_, [](const std::string &s) { Log(s); });
-    room_ = std::make_unique<OpenhouseRoom>(dir_ + "\\openhouse_room", [](const std::string &s) { Log(s); });
+    room_ = std::make_unique<OpenhouseRoom>((std::filesystem::path(dir_) / "openhouse_room").string(),
+                                            [](const std::string &s) { Log(s); });
     link_ = std::make_unique<HeadsetLink>(
         g_sync.get(), [](const std::string &s) { Log(s); },
         [](double t, const std::string &s) { if (g_sync) g_sync->Rec(t, "%s", s.c_str()); });
-    link_->SetMemory(dir_ + "\\headset.txt");
+    link_->SetMemory((std::filesystem::path(dir_) / "headset.txt").string());
     ReadSettings();
+#ifdef _WIN32
     if (MH_Initialize() != MH_OK) { Log("MH_Initialize failed"); return vr::VRInitError_None; }
+#endif
     HookHost("IVRServerDriverHost_006", 0, (void *)&Detour<0>);
     HookHost("IVRServerDriverHost_005", 1, (void *)&Detour<1>);
     rel_done_ = !steady_ || g_rel->Hook();  // the lighthouse driver loads first; if not, the worker retries
@@ -348,10 +442,16 @@ class Provider : public vr::IServerTrackedDeviceProvider {
     if (worker_.joinable()) worker_.join();
     if (g_gravity) g_gravity->Stop();
     if (link_) link_->Stop();
+#ifdef _WIN32
     for (int j = 0; j < 2; j++)
       if (g_target[j]) MH_DisableHook(g_target[j]);
+#else
+    UnhookHost();
+#endif
     if (g_rel) { g_rel->Unhook(); g_rel->Flush(true); }
+#ifdef _WIN32
     MH_Uninitialize();
+#endif
     if (g_sync) g_sync->SetRecord(nullptr);
     Log("QuestLHSync driver stopped");
     // g_sync and the mappings stay: a late pose update on another thread may still touch them while vrserver exits
@@ -474,7 +574,9 @@ class Provider : public vr::IServerTrackedDeviceProvider {
   void LeaveStandby() override {}
 
  private:
+#ifdef _WIN32
   HANDLE map_ = nullptr;
+#endif
   unsigned tick_ = 0;
   std::string dir_;
   std::unique_ptr<OpenhouseRoom> room_;  // openhouse's base stations, while it is SteamVR's lighthouse driver
@@ -513,6 +615,8 @@ class Provider : public vr::IServerTrackedDeviceProvider {
     if (e == vr::VRSettingsError_None) link_->SetPreferred(pref);
     bool grav = s->GetBool(kSection, "gravity", &e);  // levelling by resting devices' gravity (gravity.h); on unset
     g_gravity->SetEnabled(e != vr::VRSettingsError_None || grav);
+    bool gre = s->GetBool(kSection, "gravityReader", &e);  // the receivers' reader threads: off = gravity levelling on, no IMU reads
+    g_gravity->SetReader(e != vr::VRSettingsError_None || gre);
     bool steady = s->GetBool(kSection, "steadyStations", &e);  // base station moves averaged (relations.h); on unset
     steady_ = e != vr::VRSettingsError_None || steady;
     g_rel->SetEnabled(steady_);
@@ -539,7 +643,7 @@ class Provider : public vr::IServerTrackedDeviceProvider {
     while (old.size() > 9) { fs::remove(old.front(), ec); old.erase(old.begin()); }
     time_t t = time(nullptr);
     struct tm tm;
-    localtime_s(&tm, &t);
+    LocalTime(&t, &tm);
     char b[64];
     strftime(b, sizeof b, "qlhs-%Y%m%d-%H%M%S.txt", &tm);
     FILE *f = fopen((rd / b).string().c_str(), "w");
@@ -548,9 +652,10 @@ class Provider : public vr::IServerTrackedDeviceProvider {
     g_sync->SetRecord(f);
     rec_spots_ = g_sync->spots();
     g_sync->Rec(QpcNow(), "I QuestLHSync recording (qlhs_replay reads it)");
-    Log(std::string("recording to recordings\\") + b);
+    Log("recording to " + (rd / b).string());
   }
 
+#ifdef _WIN32
   void LaunchOverlay() {
     HANDLE m = OpenMutexW(SYNCHRONIZE, FALSE, QLHS_OVERLAY_MUTEX);
     if (m) { CloseHandle(m); return; }
@@ -576,6 +681,41 @@ class Provider : public vr::IServerTrackedDeviceProvider {
   }
 
   static void HmdDriverFactoryAnchor() {}
+#else
+  // the desktop dashboard app next to this library, if it was installed with it
+  void LaunchOverlay() {
+    Dl_info info{};
+    std::filesystem::path exe;
+    if (dladdr((const void *)&Log, &info) && info.dli_fname)
+      exe = std::filesystem::path(info.dli_fname).parent_path() / "QuestLHSync";
+    if (exe.empty() || !std::filesystem::exists(exe)) {
+      Log("dashboard app missing: no QuestLHSync next to the driver");
+      return;
+    }
+    pid_t pid = fork();
+    if (pid == 0) {
+      setsid();  // its own session: it outlives this driver's shutdown, and takes no terminal
+      int fd = open("/dev/null", O_RDWR);
+      if (fd >= 0) {
+        dup2(fd, 0);
+        dup2(fd, 1);
+        dup2(fd, 2);
+        if (fd > 2) close(fd);
+      }
+      // nothing this driver holds belongs in the app: the headset session socket once rode into it across
+      // the exec and outlived the session, so close every inherited descriptor here
+      std::vector<int> extra;
+      for (auto &e : std::filesystem::directory_iterator("/proc/self/fd"))
+        extra.push_back(atoi(e.path().filename().c_str()));
+      for (int f : extra)
+        if (f > 2) close(f);
+      execl(exe.c_str(), "QuestLHSync", static_cast<char *>(nullptr));
+      _exit(127);
+    }
+    if (pid > 0) Log("dashboard app started");
+    else Log("dashboard app didn't start");
+  }
+#endif
 
   void Stations() {
     std::map<std::string, std::pair<V3, M3>> raw;
@@ -586,7 +726,7 @@ class Provider : public vr::IServerTrackedDeviceProvider {
       if (int ch = d.channel.load()) chans[d.serial] = ch;
       for (int tries = 0; tries < 8; tries++) {
         uint32_t s = d.seq.load(std::memory_order_acquire);
-        if (s == 0 || (s & 1)) { Sleep(0); continue; }
+        if (s == 0 || (s & 1)) { CpuPause(); continue; }
         double p[3], q[4];
         memcpy(p, d.p, sizeof p);
         memcpy(q, d.q, sizeof q);
@@ -636,8 +776,12 @@ class Provider : public vr::IServerTrackedDeviceProvider {
     else if (s.locked) state = QLHS_LOCKED;
     else state = QLHS_ACQUIRING;
     QlhsStatus *t = g_st;
+#ifdef _WIN32
     InterlockedIncrement((volatile LONG *)&t->seq);  // odd: writing
     MemoryBarrier();
+#else
+    __atomic_add_fetch(&t->seq, 1, __ATOMIC_SEQ_CST);  // odd: writing
+#endif
     t->state = state;
     t->updated = now;
     Copy(t->hmd, sizeof t->hmd, model);
@@ -680,8 +824,12 @@ class Provider : public vr::IServerTrackedDeviceProvider {
       }
       g_pending_log.clear();
     }
+#ifdef _WIN32
     MemoryBarrier();
     InterlockedIncrement((volatile LONG *)&t->seq);
+#else
+    __atomic_add_fetch(&t->seq, 1, __ATOMIC_SEQ_CST);
+#endif
   }
 
   // a wired headset: the hooks come out, the headset search and levelling stop, as close to the add-on being off as
@@ -702,7 +850,7 @@ class Provider : public vr::IServerTrackedDeviceProvider {
         if (!stood_down_) StandDown();
       g_hide.store(false);
         if (now - last_status_ >= 0.25) { last_status_ = now; Publish(now); }
-        Sleep(50);
+        SleepMs(50);
         continue;
       }
       link_->SetWanted(g_hmd.load() >= 0);
@@ -727,14 +875,14 @@ class Provider : public vr::IServerTrackedDeviceProvider {
         overlay_started_ = true;
         LaunchOverlay();
       }
-      Sleep(50);
+      SleepMs(50);
     }
   }
 };
 
 static Provider g_provider;
 
-extern "C" __declspec(dllexport) void *HmdDriverFactory(const char *name, int *ret) {
+extern "C" QLHS_EXPORT void *HmdDriverFactory(const char *name, int *ret) {
   if (strcmp(name, vr::IServerTrackedDeviceProvider_Version) == 0) return &g_provider;
   if (ret) *ret = vr::VRInitError_Init_InterfaceNotFound;
   return nullptr;

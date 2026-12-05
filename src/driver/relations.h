@@ -46,7 +46,7 @@ class Relations {
   std::map<std::pair<uint32_t, uint32_t>, Pose> pending_;              // one far from the average, waiting for another
   bool dirty_ = false;                                                 // pairs_ changed since relations.json
   std::vector<std::string> said_;                                      // log lines for Flush
-  uint64_t saved_t_ = 0, say_t0_ = 0;                                  // GetTickCount64 ms
+  uint64_t saved_t_ = 0, say_t0_ = 0;                                  // NowMs (platform.h), ms
   int say_n_ = 0, say_skipped_ = 0;                                    // lines this minute, and dropped
   bool odd_said_ = false;                                              // a relationship that isn't a pose logged
   void *target_ = nullptr;

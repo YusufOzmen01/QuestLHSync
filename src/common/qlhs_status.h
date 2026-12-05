@@ -5,6 +5,9 @@
 #include <stdint.h>
 
 #define QLHS_SHM_NAME L"Local\\QuestLHSync"
+// POSIX shared memory (Linux), with the user's id: /dev/shm/QuestLHSync-<uid>, as the driver and the dashboard
+// app open it
+#define QLHS_SHM_NAME_FMT "/QuestLHSync-%d"
 #define QLHS_OVERLAY_MUTEX L"Local\\QuestLHSyncOverlay"
 #define QLHS_MAGIC 0x53484C51u  // "QLHS"
 #define QLHS_VERSION 2

@@ -9,7 +9,15 @@ UNIT=$HOME/.config/systemd/user/questlhsync.service
 VRPATHREG=/opt/steamvr/bin/linuxarm64/vrpathreg
 # Desktop Mode's terminal has XDG_RUNTIME_DIR=/run/user/<uid>/nested_plasma, where systemctl --user finds no systemd
 export XDG_RUNTIME_DIR=/run/user/$(id -u)
+systemctl --user show-environment >/dev/null 2>&1 ||
+  { echo "systemctl --user finds no systemd at $XDG_RUNTIME_DIR: run this in Desktop Mode's terminal (ssh counts too), not from Game Mode's console" >&2; exit 1; }
 [ -x "$VRPATHREG" ] || { echo "SteamVR not found in /opt/steamvr: is this a Steam Frame?" >&2; exit 1; }
+# every file this copies, checked up front: run from a wrong folder (the tarball's parent, say) fails here with the
+# file's name, rather than leaving an older install half-updated
+for f in lhsyncd questlhsync.service questlhsync_frame/driver.vrdrivermanifest \
+         questlhsync_frame/bin/linuxarm64/driver_questlhsync_frame.so; do
+  [ -f "$HERE/$f" ] || { echo "$HERE has no $f: run install.sh from the unpacked QuestLHSync-frame folder" >&2; exit 1; }
+done
 
 systemctl --user stop questlhsync.service 2>/dev/null || true
 mkdir -p "$DEST/questlhsync_frame/bin/linuxarm64" "$(dirname "$UNIT")"
@@ -24,8 +32,11 @@ cp "$HERE/questlhsync.service" "$UNIT"
 systemctl --user daemon-reload
 systemctl --user enable --now questlhsync.service
 echo "lhsyncd installed in $DEST and running"
+# never touches a running SteamVR: loading the new driver needs one restart of it, which is his to do
 if systemctl --user is-active --quiet steamvr.service; then
-  echo "restarting SteamVR on the headset to load the questlhsync_frame driver"
-  systemctl --user restart steamvr.service
+  echo "restart SteamVR on the headset once to load the questlhsync_frame driver: systemctl --user restart steamvr.service"
+else
+  echo "start SteamVR on the headset once to load the questlhsync_frame driver"
 fi
 echo "done: start SteamVR on the PC"
+echo "on the headset: journalctl --user -u questlhsync is lhsyncd's log; once SteamVR runs, ls /run/user/$(id -u)/questlhsync shows xrfds.sock"

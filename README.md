@@ -27,8 +27,8 @@ headset module.
 - Or a **Steam Frame**. No root, no developer password: everything installs as
   your user.
 - **SteamVR base stations**, 1.0 or 2.0.
-- **Windows with SteamVR**, with the headset streamed by anything: Steam Link,
-  Link, Air Link, Virtual Desktop, ALVR, CreoleCast...
+- **Windows or Linux with SteamVR**, with the headset streamed by anything:
+  Steam Link, Link, Air Link, Virtual Desktop, ALVR, CreoleCast...
 - The PC and the headset on the **same local network**.
 - At least **one lighthouse device switched on** (a tracker or an Index
   controller). SteamVR only shows base stations while one is on.
@@ -73,6 +73,17 @@ Each device has its own file in
    ```
    "C:\Program Files (x86)\Steam\steamapps\common\SteamVR\bin\win64\vrpathreg.exe" adddriver "C:\path\to\questlhsync"
    ```
+
+   **Linux:** copy the `questlhsync` folder from `QuestLHSync-steamvr-linux-<version>.zip`
+   (or build it with `./build.sh`) into SteamVR's `drivers` directory —
+   `~/.local/share/Steam/steamapps/common/SteamVR/drivers`, or wherever your
+   SteamVR lives. SteamVR finds it there: no registration, no installer, and it
+   updates when you replace the folder. The driver starts the dashboard app with
+   it: a desktop window with the same page and buttons (X11, so it needs libcairo
+   and libX11, which a desktop has; building it from source needs their headers,
+   and build.sh skips it without them). The in-headset dashboard page and the
+   base station placement averaging are Windows-only for now: on Linux the base
+   stations are placed as SteamVR places them.
 
 3. Turn off SpaceCalibrator, OpenVR-SpaceSync or anything else that moves
    lighthouse devices. Two tools correcting the same devices fight each other.
@@ -126,6 +137,7 @@ Optional, in `steamvr.vrsettings` under `"driver_questlhsync"`:
 | `anyHmd` | `false` | Use SteamVR's headset even when it isn't named a Quest Pro, 3, 3S or Steam Frame |
 | `record` | `false` | Record every session (same as the button) |
 | `gravity` | `true` | `false` turns levelling by the lighthouse devices' accelerometers off |
+| `gravityReader` | `true` | `false` stops reading the receivers' accelerometers: the reader threads never run and gravity levelling is off; see Troubleshooting |
 | `steadyStations` | `true` | `false` lets SteamVR move base stations by each new measurement instead of their average |
 
 With a wired headset (SteamVR's headset is a lighthouse one, or tracked by a driver that isn't a streamer's: Index, Vive, Windows Mixed Reality, ...), QuestLHSync switches itself off: no corrections, no levelling, no base station averaging, and the dashboard closes. `anyHmd` keeps it on for a headset it wouldn't otherwise accept (never a lighthouse one).
@@ -144,6 +156,16 @@ With a wired headset (SteamVR's headset is a lighthouse one, or tracked by a dri
 - **"Waiting for base stations":** switch on a tracker or controller.
 - **"Finding the base stations" for a long time:** face each base station for a
   few seconds.
+- **vrserver crashes or corrupts on Linux while levelling runs:** set
+  `gravityReader` to `false`. On some hosts the receivers' reader threads
+  coincide with heap corruption inside vrserver. The readers spawn only while
+  `gravity` and `gravityReader` are both
+  on, so switching either one off takes them out. On a headset streamed over
+  vrlink (the Frame, for one) the readers can never get samples anyway: the
+  PC has no Valve USB receiver for them to find, so switching them off costs
+  nothing there. With the readers off, levelling by gravity is off — the
+  reference frame's tilt goes uncorrected — while alignment, tracking and base
+  station averaging keep working.
 
 ## Privacy and security
 
