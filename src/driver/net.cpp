@@ -1,18 +1,35 @@
 #include "net.h"
 
+#ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <iphlpapi.h>
 #include <windows.h>
+#else
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <ifaddrs.h>
+#include <net/if.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <sys/types.h>
+#include <time.h>
+#include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <map>
 #include <set>
 
+#include "platform.h"
 #include "sync.h"
 
 static const int kUdpPort = 47281, kTcpPort = 47280;
@@ -23,12 +40,40 @@ static const double kQuietSwitch = 20.0;  // s
 static const double kQuietAgain = 120.0;  // s, once it gave way and came round again: nothing else answered then
 static const size_t kKnownMax = 8;        // headsets kept in the memory
 
+#ifdef _WIN32
+using Socket = SOCKET;
+static const Socket kBadSocket = INVALID_SOCKET;
+static void CloseSocket(Socket s) { closesocket(s); }
+#else
+using Socket = int;
+static const Socket kBadSocket = -1;
+static void CloseSocket(Socket s) { ::close(s); }
+#endif
+
+// poll, not select: select's first argument is ignored by Winsock but is the descriptor count on POSIX, and
+// select(0, …) there checks nothing and never reports readiness
+#ifdef _WIN32
+using PollFd = WSAPOLLFD;
+static int WaitPoll(PollFd *p, int n, int ms) { return WSAPoll(p, n, ms); }
+#else
+using PollFd = pollfd;
+static int WaitPoll(PollFd *p, int n, int ms) { return ::poll(p, n, ms); }
+#endif
+
+#ifdef _WIN32
 double QpcNow() {
   static LARGE_INTEGER f = [] { LARGE_INTEGER v; QueryPerformanceFrequency(&v); return v; }();
   LARGE_INTEGER c;
   QueryPerformanceCounter(&c);
   return (double)(c.QuadPart / f.QuadPart) + (double)(c.QuadPart % f.QuadPart) / (double)f.QuadPart;
 }
+#else
+double QpcNow() {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (double)((int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec) / 1e9;
+}
+#endif
 
 void HeadsetLink::Start() {
   if (run_) return;
@@ -173,12 +218,14 @@ bool HeadsetLink::Others(const std::string &ip) const {
 }
 
 static void Sleep_(std::atomic<bool> &run, int ms) {
-  for (int i = 0; i < ms / 50 && run; i++) Sleep(50);
+  for (int i = 0; i < ms / 50 && run; i++) SleepMs(50);
 }
 
 void HeadsetLink::Loop() {
+#ifdef _WIN32
   WSADATA wd;
   WSAStartup(MAKEWORD(2, 2), &wd);
+#endif
   int quiet = 0;
   while (run_) {
     if (!wanted_) { state_ = kIdle; Sleep_(run_, 500); continue; }
@@ -231,10 +278,13 @@ void HeadsetLink::Loop() {
     state_ = kSearching;
     Sleep_(run_, 2000);
   }
+#ifdef _WIN32
   WSACleanup();
+#endif
 }
 
 // directed broadcast address of every IPv4 interface that's up
+#ifdef _WIN32
 static std::vector<sockaddr_in> Broadcasts() {
   std::vector<sockaddr_in> out;
   ULONG sz = 16384;
@@ -261,11 +311,35 @@ static std::vector<sockaddr_in> Broadcasts() {
   }
   return out;
 }
+#else
+static std::vector<sockaddr_in> Broadcasts() {
+  std::vector<sockaddr_in> out;
+  ifaddrs *ifa = nullptr;
+  if (getifaddrs(&ifa) != 0) return out;
+  for (const ifaddrs *a = ifa; a; a = a->ifa_next) {
+    if (!a->ifa_addr || !a->ifa_netmask || a->ifa_addr->sa_family != AF_INET) continue;
+    if (!(a->ifa_flags & IFF_UP) || (a->ifa_flags & IFF_LOOPBACK)) continue;
+    const auto *sin = (const sockaddr_in *)a->ifa_addr;
+    const auto *net = (const sockaddr_in *)a->ifa_netmask;
+    uint32_t ip = ntohl(sin->sin_addr.s_addr), mask = ntohl(net->sin_addr.s_addr);
+    int prefix = 0;
+    for (uint32_t m = mask; m; m &= m - 1) prefix++;
+    if (prefix == 0 || prefix >= 31) continue;  // as Windows: a /0 or a /31 links nowhere to broadcast to
+    sockaddr_in b{};
+    b.sin_family = AF_INET;
+    b.sin_port = htons(kUdpPort);
+    b.sin_addr.s_addr = htonl(ip | ~mask);
+    out.push_back(b);
+  }
+  freeifaddrs(ifa);
+  return out;
+}
+#endif
 
 bool HeadsetLink::Discover(std::vector<Found> &out) {
-  SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-  if (s == INVALID_SOCKET) return false;
-  BOOL on = TRUE;
+  Socket s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+  if (s == kBadSocket) return false;
+  int on = 1;
   setsockopt(s, SOL_SOCKET, SO_BROADCAST, (const char *)&on, sizeof on);
   sockaddr_in any{};
   any.sin_family = AF_INET;
@@ -300,14 +374,11 @@ bool HeadsetLink::Discover(std::vector<Found> &out) {
   for (;;) {
     double left = until - QpcNow();
     if (left <= 0) break;
-    fd_set rf;
-    FD_ZERO(&rf);
-    FD_SET(s, &rf);
-    timeval tv{0, (long)(left * 1e6)};
-    if (select(0, &rf, nullptr, nullptr, &tv) <= 0) break;
+    PollFd p{s, POLLIN, 0};
+    if (WaitPoll(&p, 1, (int)(left * 1000)) <= 0) break;
     char buf[512];
     sockaddr_in from{};
-    int fl = sizeof from;
+    socklen_t fl = sizeof from;
     int n = recvfrom(s, buf, sizeof buf - 1, 0, (sockaddr *)&from, &fl);
     if (n <= 0) continue;
     buf[n] = 0;
@@ -320,11 +391,11 @@ bool HeadsetLink::Discover(std::vector<Found> &out) {
     for (char *c = model; *c; c++) if (*c == '_') *c = ' ';
     out.push_back({ip, serial, model, port ? port : kTcpPort});
   }
-  closesocket(s);
+  CloseSocket(s);
   return !out.empty();
 }
 
-static bool SendAll(SOCKET s, const std::string &d) {
+static bool SendAll(Socket s, const std::string &d) {
   size_t o = 0;
   while (o < d.size()) {
     int n = send(s, d.data() + o, (int)(d.size() - o), 0);
@@ -342,25 +413,37 @@ bool HeadsetLink::Session(const Found &f) {
   char port[16];
   snprintf(port, sizeof port, "%d", f.port);
   if (getaddrinfo(f.ip.c_str(), port, &hint, &res) != 0 || !res) return false;
-  SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+  Socket s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+#ifdef _WIN32
   u_long nb = 1;
   ioctlsocket(s, FIONBIO, &nb);
+#else
+  fcntl(s, F_SETFL, fcntl(s, F_GETFL, 0) | O_NONBLOCK);
+#endif
   connect(s, res->ai_addr, (int)res->ai_addrlen);
   freeaddrinfo(res);
-  fd_set wf, ef;
-  FD_ZERO(&wf); FD_SET(s, &wf);
-  FD_ZERO(&ef); FD_SET(s, &ef);
-  timeval tv{3, 0};
-  if (select(0, nullptr, &wf, &ef, &tv) <= 0 || FD_ISSET(s, &ef)) {
+  PollFd p{s, POLLOUT, 0};
+  bool failed = WaitPoll(&p, 1, 3000) <= 0 || (p.revents & POLLERR) != 0;
+  if (!failed) {  // writable can still mean refused: the error sits in SO_ERROR
+    int e = 0;
+    socklen_t l = sizeof e;
+    getsockopt(s, SOL_SOCKET, SO_ERROR, (char *)&e, (socklen_t *)&l);
+    failed = e != 0;
+  }
+  if (failed) {
     std::lock_guard<std::mutex> g(m_);
     if (failed_ip_ != f.ip) log_("headset " + f.ip + ": TCP connect failed");  // once per address, not every retry
     failed_ip_ = f.ip;
-    closesocket(s);
+    CloseSocket(s);
     return false;
   }
+#ifdef _WIN32
   nb = 0;
   ioctlsocket(s, FIONBIO, &nb);
-  BOOL on = TRUE;
+#else
+  fcntl(s, F_SETFL, fcntl(s, F_GETFL, 0) & ~O_NONBLOCK);
+#endif
+  int on = 1;
   setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (const char *)&on, sizeof on);
   setsockopt(s, SOL_SOCKET, SO_KEEPALIVE, (const char *)&on, sizeof on);
   {
@@ -414,11 +497,8 @@ bool HeadsetLink::Session(const Found &f) {
       if (!SendAll(s, p)) break;
     }
     if (now - last_rx > 10) { log_("headset: nothing received for 10 s, reconnecting"); break; }
-    fd_set rf;
-    FD_ZERO(&rf);
-    FD_SET(s, &rf);
-    timeval t2{0, 50000};
-    int r = select(0, &rf, nullptr, nullptr, &t2);
+    PollFd p{s, POLLIN, 0};
+    int r = WaitPoll(&p, 1, 50);
     if (r < 0) break;
     if (r == 0) continue;
     int n = recv(s, buf, sizeof buf, 0);
@@ -530,7 +610,7 @@ bool HeadsetLink::Session(const Found &f) {
     }
     in.erase(0, pos);
   }
-  closesocket(s);
+  CloseSocket(s);
   state_ = kSearching;
   return !wrong;
 }

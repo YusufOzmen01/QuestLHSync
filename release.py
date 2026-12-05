@@ -1,8 +1,9 @@
-"""Packs the release files into out/release-<version>/ from what build.bat, magisk/build_module.py and frame/build.py
-built, one per device:
+"""Packs the release files into out/release-<version>/ from what build.bat, build.sh, magisk/build_module.py and
+frame/build.py built, one per device:
 
   QuestLHSync-steamvr-installer.exe        installs and updates the SteamVR driver (downloads the zip below)
   QuestLHSync-steamvr-<version>.zip        the SteamVR driver folder questlhsync/ (driver, dashboard app, openvr_api.dll)
+  QuestLHSync-steamvr-linux-<version>.zip  the SteamVR driver for a Linux host (build.sh's), when bin/linux* has one
   QuestLHSync-quest-module-<version>.zip   the Quest's Magisk module
   QuestLHSync-frame-module-<version>.tar.gz  the Steam Frame's package
   QuestLHSync-frame-installer.flatpak      the Steam Frame's installer app, when out/ has one (built on arm64 Linux)
@@ -48,6 +49,31 @@ def steamvr_zip(out):
             z.write(os.path.join(HERE, f), f)
 
 
+def linux_drivers():
+    return sorted(glob.glob(os.path.join(DRIVER, "bin", "linux*", "driver_questlhsync.so")))
+
+
+def linux_files():
+    # the driver, and the dashboard app beside it when build.sh made one
+    out = []
+    for so in linux_drivers():
+        out.append(so)
+        app = os.path.join(os.path.dirname(so), "QuestLHSync")
+        if os.path.exists(app):
+            out.append(app)
+    return out
+
+
+def steamvr_linux_zip(out):
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
+        for rel in ("driver.vrdrivermanifest", "resources/settings/default.vrsettings"):
+            z.write(os.path.join(DRIVER, rel), "questlhsync/" + rel)
+        for f in linux_files():
+            z.write(f, "questlhsync/" + os.path.relpath(f, DRIVER))
+        for f in NOTICES:
+            z.write(os.path.join(HERE, f), f)
+
+
 def module_zip(out):
     with zipfile.ZipFile(MODULE) as src, zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
         for info in src.infolist():  # as built: Magisk reads its META-INF and module.prop from it
@@ -77,6 +103,11 @@ def main():
         (FRAME, newest("frame/src", "frame/driver", "frame/package", "src/headset"),
          "python frame\\build.py"),
     ]
+    for so in linux_drivers():
+        checks.append((so, newest("src/driver", "src/common", "third_party"), "./build.sh"))
+        app = os.path.join(os.path.dirname(so), "QuestLHSync")
+        if os.path.exists(app):
+            checks.append((app, newest("src/overlay", "src/common"), "./build.sh"))
     for path, src, how in checks:
         if not os.path.exists(path) or os.path.getmtime(path) < src:
             sys.exit(f"{os.path.relpath(path, HERE)} is missing or older than its sources: run {how}")
@@ -86,6 +117,8 @@ def main():
     os.makedirs(dest)
     shutil.copy2(INSTALLER, os.path.join(dest, "QuestLHSync-steamvr-installer.exe"))
     steamvr_zip(os.path.join(dest, f"QuestLHSync-steamvr-{ver}.zip"))
+    if linux_drivers():
+        steamvr_linux_zip(os.path.join(dest, f"QuestLHSync-steamvr-linux-{ver}.zip"))
     module_zip(os.path.join(dest, f"QuestLHSync-quest-module-{ver}.zip"))
     frame_tar(os.path.join(dest, f"QuestLHSync-frame-module-{ver}.tar.gz"))
     flatpaks = sorted(glob.glob(os.path.join(HERE, "out", "QuestLHSync-frame-installer*.flatpak")), key=os.path.getmtime)
@@ -95,6 +128,8 @@ def main():
         print(f"  {f}  ({os.path.getsize(os.path.join(dest, f)) / 1e6:.1f} MB)")
     if not flatpaks:
         print("  (no out/QuestLHSync-frame-installer*.flatpak: attach the Frame's installer app on its own)")
+    if not linux_drivers():
+        print("  (no driver/questlhsync/bin/linux*/driver_questlhsync.so: run ./build.sh for a Linux host's zip)")
     print(f"built {dest}")
 
 

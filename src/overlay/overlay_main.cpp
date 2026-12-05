@@ -1,13 +1,36 @@
 // QuestLHSync.exe: the SteamVR dashboard page. Started by the driver each session, exits with SteamVR.
-// Reads the driver's status from the shared memory (qlhs_status.h), draws it with GDI at 2x and downsamples
-// (anti-aliased shapes and text), and sends the buttons back as commands.
-//   QuestLHSync.exe --preview out.png [locked|acquiring|still|frozen|searching|nohmd]   renders a sample page, no VR
+// Reads the driver's status from the shared memory (qlhs_status.h), draws the page at 2x and downsamples
+// (anti-aliased shapes and text), and sends the buttons back as commands: GDI, a Win32 window and the
+// dashboard overlay on Windows; cairo and an X11 window on Linux (the dashboard overlay's texture path is
+// DirectX-only, so Linux gets the desktop window the driver starts next to the driver library).
+//   QuestLHSync --preview out.png [locked|acquiring|still|frozen|searching|nohmd]   renders a sample page, no VR
+#ifdef _WIN32
 #include <windows.h>
 #include <d3d11.h>
 #include <dxgi.h>
 #include <shellapi.h>
 #include <tlhelp32.h>
 #undef small  // rpcndr.h (via d3d11.h): "#define small char"
+
+#include <openvr.h>
+#else
+#include <cairo/cairo.h>
+#include <cairo/cairo-xlib.h>
+#include <X11/Xlib.h>
+#include <X11/Xutil.h>
+#include <X11/Xatom.h>
+#include <X11/cursorfont.h>
+#include <dirent.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <sys/file.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+#include <atomic>
+#include <chrono>
+#include <thread>
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -18,19 +41,23 @@
 #include <string>
 #include <vector>
 
-#include <openvr.h>
-
 #include "../common/qlhs_status.h"
 
 static const int W = 1280, H = 800, SS = 2;  // page size, supersampling
 
 // ---------------------------------------------------------------- canvas
+namespace col {
+const uint32_t bg = 0x14161b, card = 0x1d2027, card2 = 0x252932, line = 0x30343e, text = 0xeceef2, dim = 0x9aa1ad,
+               faint = 0x6b7280, green = 0x3ccf6e, amber = 0xffb224, red = 0xff5f57, blue = 0x5b8cff, grey = 0x8e93a0;
+}
+
+#ifdef _WIN32
 struct Canvas {
-  int w, h;
+  int w, h, stride;
   HDC dc;
   HBITMAP bmp;
   uint32_t *px;
-  Canvas(int w_, int h_) : w(w_), h(h_) {
+  Canvas(int w_, int h_) : w(w_), h(h_), stride(w_) {
     BITMAPINFO bi{};
     bi.bmiHeader.biSize = sizeof bi.bmiHeader;
     bi.bmiHeader.biWidth = w;
@@ -47,18 +74,21 @@ struct Canvas {
 
 static COLORREF C(uint32_t rgb) { return RGB((rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255); }
 
-namespace col {
-const uint32_t bg = 0x14161b, card = 0x1d2027, card2 = 0x252932, line = 0x30343e, text = 0xeceef2, dim = 0x9aa1ad,
-               faint = 0x6b7280, green = 0x3ccf6e, amber = 0xffb224, red = 0xff5f57, blue = 0x5b8cff, grey = 0x8e93a0;
+static std::wstring Wide(const char *s) {
+  int n = MultiByteToWideChar(CP_UTF8, 0, s, -1, nullptr, 0);
+  std::wstring w(n ? n - 1 : 0, L'\0');
+  if (n > 1) MultiByteToWideChar(CP_UTF8, 0, s, -1, w.data(), n);
+  return w;
 }
 
-struct Font {
+struct Face {
   HFONT f;
-  Font(int px, int weight, const wchar_t *face = L"Segoe UI") {
-    f = CreateFontW(-px * SS, 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                    ANTIALIASED_QUALITY, DEFAULT_PITCH, face);
+  Face(int px, bool bold, bool mono) {
+    const wchar_t *face = mono ? L"Cascadia Mono" : bold ? L"Segoe UI Semibold" : L"Segoe UI";
+    f = CreateFontW(-px * SS, 0, 0, 0, bold ? FW_SEMIBOLD : FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                    CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH, face);
   }
-  ~Font() { DeleteObject(f); }
+  ~Face() { DeleteObject(f); }
 };
 
 struct Painter {
@@ -81,12 +111,20 @@ struct Painter {
     DeleteObject(p);
   }
   void Dot(int cx, int cy, int r, uint32_t color) { Rect(cx - r, cy - r, 2 * r, 2 * r, color, r); }
+  void Line(int x0, int y0, int x1, int y1, uint32_t color, int width) {
+    HPEN p = CreatePen(PS_SOLID, width * SS, C(color));
+    HGDIOBJ op = SelectObject(c.dc, p);
+    MoveToEx(c.dc, x0 * SS, y0 * SS, nullptr);
+    LineTo(c.dc, x1 * SS, y1 * SS);
+    SelectObject(c.dc, op);
+    DeleteObject(p);
+  }
   // text; align 0 left, 1 center, 2 right (x is the anchor). returns the width
-  int Text(int x, int y, const std::wstring &s, const Font &f, uint32_t color, int align = 0, int maxw = 0) {
+  int Text(int x, int y, const std::string &s, const Face &f, uint32_t color, int align = 0, int maxw = 0) {
     HGDIOBJ of = SelectObject(c.dc, f.f);
     SetTextColor(c.dc, C(color));
     SIZE sz;
-    std::wstring t = s;
+    std::wstring t = Wide(s.c_str());
     GetTextExtentPoint32W(c.dc, t.c_str(), (int)t.size(), &sz);
     if (maxw > 0)
       while (sz.cx > maxw * SS && t.size() > 2) {
@@ -98,109 +136,213 @@ struct Painter {
     SelectObject(c.dc, of);
     return sz.cx / SS;
   }
+  int TextWidth(const std::string &s, const Face &f) {
+    HGDIOBJ of = SelectObject(c.dc, f.f);
+    SIZE sz;
+    std::wstring t = Wide(s.c_str());
+    GetTextExtentPoint32W(c.dc, t.c_str(), (int)t.size(), &sz);
+    SelectObject(c.dc, of);
+    return sz.cx / SS;
+  }
+};
+#else
+struct Canvas {
+  int w, h, stride;
+  cairo_surface_t *s;
+  cairo_t *cr;
+  uint32_t *px;
+  Canvas(int w_, int h_) : w(w_), h(h_) {
+    s = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, w, h);
+    cr = cairo_create(s);
+    px = (uint32_t *)cairo_image_surface_get_data(s);
+    stride = (int)cairo_image_surface_get_stride(s) / 4;
+  }
+  ~Canvas() {
+    cairo_destroy(cr);
+    cairo_surface_destroy(s);
+  }
 };
 
-static std::wstring Wide(const char *s) {
-  int n = MultiByteToWideChar(CP_UTF8, 0, s, -1, nullptr, 0);
-  std::wstring w(n ? n - 1 : 0, L'\0');
-  if (n > 1) MultiByteToWideChar(CP_UTF8, 0, s, -1, w.data(), n);
-  return w;
+struct Face {
+  int px;
+  bool bold, mono;
+  Face(int px_, bool bold_, bool mono_) : px(px_), bold(bold_), mono(mono_) {}
+};
+
+static constexpr double kPi = 3.14159265358979;
+
+static void RRect(cairo_t *cr, double x, double y, double w, double h, double r) {
+  if (r > w / 2) r = w / 2;
+  if (r > h / 2) r = h / 2;
+  cairo_new_sub_path(cr);
+  cairo_arc(cr, x + w - r, y + r, r, -kPi / 2, 0);
+  cairo_arc(cr, x + w - r, y + h - r, r, 0, kPi / 2);
+  cairo_arc(cr, x + r, y + h - r, r, kPi / 2, kPi);
+  cairo_arc(cr, x + r, y + r, r, kPi, 1.5 * kPi);
+  cairo_close_path(cr);
 }
 
-static std::wstring F(const wchar_t *fmt, ...) {
-  wchar_t b[512];
+static double Ch(uint32_t c, int shift) { return ((c >> shift) & 255) / 255.0; }
+
+struct Painter {
+  Canvas &c;
+  explicit Painter(Canvas &cv) : c(cv) {}
+  void Rect(int x, int y, int w, int h, uint32_t color, int r = 0) {
+    cairo_t *cr = c.cr;
+    cairo_set_source_rgba(cr, Ch(color, 16), Ch(color, 8), Ch(color, 0), 1);
+    cairo_new_path(cr);
+    if (r) RRect(cr, x * SS, y * SS, w * SS, h * SS, r * SS);
+    else cairo_rectangle(cr, x * SS, y * SS, w * SS, h * SS);
+    cairo_fill(cr);
+  }
+  void Outline(int x, int y, int w, int h, uint32_t color, int r, int width = 1) {
+    cairo_t *cr = c.cr;
+    cairo_set_source_rgba(cr, Ch(color, 16), Ch(color, 8), Ch(color, 0), 1);
+    cairo_set_line_width(cr, width * SS);
+    cairo_new_path(cr);
+    RRect(cr, x * SS, y * SS, w * SS, h * SS, r * SS);
+    cairo_stroke(cr);
+  }
+  void Dot(int cx, int cy, int r, uint32_t color) { Rect(cx - r, cy - r, 2 * r, 2 * r, color, r); }
+  void Line(int x0, int y0, int x1, int y1, uint32_t color, int width) {
+    cairo_t *cr = c.cr;
+    cairo_set_source_rgba(cr, Ch(color, 16), Ch(color, 8), Ch(color, 0), 1);
+    cairo_set_line_width(cr, width * SS);
+    cairo_new_path(cr);
+    cairo_move_to(cr, x0 * SS, y0 * SS);
+    cairo_line_to(cr, x1 * SS, y1 * SS);
+    cairo_stroke(cr);
+  }
+  // text; align 0 left, 1 center, 2 right (x is the anchor). returns the width
+  int Text(int x, int y, const std::string &s, const Face &f, uint32_t color, int align = 0, int maxw = 0) {
+    cairo_t *cr = c.cr;
+    Select(cr, f);
+    std::string t = s;
+    cairo_text_extents_t e;
+    cairo_text_extents(cr, t.c_str(), &e);
+    if (maxw > 0) {
+      cairo_text_extents_t el;
+      cairo_text_extents(cr, "…", &el);  // room for the ellipsis while shrinking
+      bool cut = false;
+      while (e.x_advance + el.x_advance > maxw * SS && t.size() > 3) {
+        size_t k = t.size() - 1;
+        while (k > 0 && ((unsigned char)t[k] & 0xC0) == 0x80) k--;  // back to the last code point's first byte
+        t.erase(k);
+        cairo_text_extents(cr, t.c_str(), &e);
+        cut = true;
+      }
+      if (cut) t += "…";
+    }
+    cairo_set_source_rgba(cr, Ch(color, 16), Ch(color, 8), Ch(color, 0), 1);
+    cairo_font_extents_t fe;
+    cairo_font_extents(cr, &fe);  // GDI's TextOut y is the text's top, cairo's move_to is the baseline
+    cairo_move_to(cr, x * SS - (align == 1 ? e.x_advance / 2 : align == 2 ? e.x_advance : 0), y * SS + fe.ascent);
+    cairo_show_text(cr, t.c_str());
+    return (int)(e.x_advance / SS);
+  }
+  int TextWidth(const std::string &s, const Face &f) {
+    Select(c.cr, f);
+    cairo_text_extents_t e;
+    cairo_text_extents(c.cr, s.c_str(), &e);
+    return (int)(e.x_advance / SS);
+  }
+  static void Select(cairo_t *cr, const Face &f) {
+    cairo_select_font_face(cr, f.mono ? "Monospace" : "Sans", CAIRO_FONT_SLANT_NORMAL,
+                           f.bold ? CAIRO_FONT_WEIGHT_BOLD : CAIRO_FONT_WEIGHT_NORMAL);
+    cairo_set_font_size(cr, f.px * SS);
+  }
+};
+#endif
+
+static std::string Fmt(const char *fmt, ...) {
+  char b[512];
   va_list ap;
   va_start(ap, fmt);
-  _vsnwprintf_s(b, _countof(b), _TRUNCATE, fmt, ap);
+  vsnprintf(b, sizeof b, fmt, ap);
   va_end(ap);
   return b;
 }
 
-static std::wstring Ago(double s) {
-  if (s < 0) return L"not yet";
-  if (s < 1.5) return L"now";
-  if (s < 90) return F(L"%.0f s ago", s);
-  if (s < 5400) return F(L"%.0f min ago", s / 60);
-  return F(L"%.1f h ago", s / 3600);
+static std::string Ago(double s) {
+  if (s < 0) return "not yet";
+  if (s < 1.5) return "now";
+  if (s < 90) return Fmt("%.0f s ago", s);
+  if (s < 5400) return Fmt("%.0f min ago", s / 60);
+  return Fmt("%.1f h ago", s / 3600);
 }
 
-static std::wstring Dur(double s) {
-  if (s < 90) return F(L"%.0f s", s);
-  if (s < 5400) return F(L"%.0f min", s / 60);
-  return F(L"%.1f h", s / 3600);
+static std::string Dur(double s) {
+  if (s < 90) return Fmt("%.0f s", s);
+  if (s < 5400) return Fmt("%.0f min", s / 60);
+  return Fmt("%.1f h", s / 3600);
 }
 
 // ---------------------------------------------------------------- page
-struct Button { int x, y, w, h, cmd; std::wstring label; bool primary; };
+struct Button { int x, y, w, h, cmd; std::string label; bool primary; };
 
 struct Page {
   std::vector<Button> buttons;
   int hover = -1;
 };
 
-static void StateText(const QlhsStatus &s, bool stale, std::wstring &title, std::wstring &sub, uint32_t &color) {
-  if (stale) { title = L"Driver not running"; sub = L"The QuestLHSync driver isn't updating. Restart SteamVR."; color = col::red; return; }
+static void StateText(const QlhsStatus &s, bool stale, std::string &title, std::string &sub, uint32_t &color) {
+  if (stale) { title = "Driver not running"; sub = "The QuestLHSync driver isn't updating. Restart SteamVR."; color = col::red; return; }
   switch (s.state) {
     case QLHS_NO_HMD:
-      title = L"Waiting for a Quest or Steam Frame";
-      sub = s.hmd[0] ? L"SteamVR's headset isn't a Quest Pro, 3, 3S or Steam Frame, so the lighthouse space is left alone."
-                     : L"Start your streaming app (Steam Link, Link, Air Link, Virtual Desktop, ALVR, ...).";
+      title = "Waiting for a Quest or Steam Frame";
+      sub = s.hmd[0] ? "SteamVR's headset isn't a Quest Pro, 3, 3S or Steam Frame, so the lighthouse space is left alone."
+                     : "Start your streaming app (Steam Link, Link, Air Link, Virtual Desktop, ALVR, ...).";
       color = col::grey;
       break;
     case QLHS_SEARCHING:
-      title = L"Looking for the headset";
-      sub = L"No headset with QuestLHSync's lhsyncd answers on the network. Is it awake and on the same Wi-Fi?";
+      title = "Looking for the headset";
+      sub = "No headset with QuestLHSync's lhsyncd answers on the network. Is it awake and on the same Wi-Fi?";
       color = col::amber;
       break;
-    case QLHS_CONNECTING: title = L"Connecting"; sub = L"Found the headset, opening the camera stream."; color = col::amber; break;
+    case QLHS_CONNECTING: title = "Connecting"; sub = "Found the headset, opening the camera stream."; color = col::amber; break;
     case QLHS_NO_CAMERAS:
-      title = L"No camera frames";
-      sub = L"Connected, but the tracking cameras send nothing. Put the headset on (or wake it) and check lhsyncd.";
+      title = "No camera frames";
+      sub = "Connected, but the tracking cameras send nothing. Put the headset on (or wake it) and check lhsyncd.";
       color = col::red;
       break;
     case QLHS_NO_STATIONS:
-      title = L"Waiting for base stations";
-      sub = L"SteamVR shows base stations only while a lighthouse device (tracker, controller) is on. Turn one on.";
+      title = "Waiting for base stations";
+      sub = "SteamVR shows base stations only while a lighthouse device (tracker, controller) is on. Turn one on.";
       color = col::amber;
       break;
     case QLHS_ACQUIRING:
-      title = L"Finding the base stations";
-      sub = s.head_still == 2 ? L"SteamVR isn't getting your head's motion. Is SteamVR's view in the headset, not a desktop view?"
-            : s.head_still   ? L"The headset isn't moving, so its camera frames wait. Put it on and look around the room."
-                             : L"Look around the room so the cameras catch both base stations' flashes.";
+      title = "Finding the base stations";
+      sub = s.head_still == 2 ? "SteamVR isn't getting your head's motion. Is SteamVR's view in the headset, not a desktop view?"
+            : s.head_still   ? "The headset isn't moving, so its camera frames wait. Put it on and look around the room."
+                             : "Look around the room so the cameras catch both base stations' flashes.";
       color = col::amber;
       break;
     case QLHS_LOCKED:
-      title = s.paused ? L"Locked, corrections paused" : L"Locked";
-      sub = s.paused ? L"Lighthouse devices stay where they are until you resume."
-                     : L"Lighthouse devices follow the headset's own tracking.";
+      title = s.paused ? "Locked, corrections paused" : "Locked";
+      sub = s.paused ? "Lighthouse devices stay where they are until you resume."
+                     : "Lighthouse devices follow the headset's own tracking.";
       color = s.paused ? col::amber : col::green;
       break;
-    default: title = L"Starting"; sub = L""; color = col::grey;
+    default: title = "Starting"; sub = ""; color = col::grey;
   }
 }
 
 static void Draw(Canvas &cv, Page &pg, const QlhsStatus &s, bool stale) {
   Painter p(cv);
-  Font h1(40, FW_SEMIBOLD, L"Segoe UI Semibold"), h2(22, FW_SEMIBOLD, L"Segoe UI Semibold"), body(21, FW_NORMAL),
-      small(17, FW_NORMAL), label(16, FW_SEMIBOLD, L"Segoe UI Semibold"), big(28, FW_SEMIBOLD, L"Segoe UI Semibold"),
-      mono(17, FW_NORMAL, L"Cascadia Mono");
+  Face h1(40, true, false), h2(22, true, false), body(21, false, false), small(17, false, false),
+      label(16, true, false), big(28, true, false), mono(17, false, true);
   p.Rect(0, 0, W, H, col::bg);
 
   // header
-  int tw = p.Text(48, 34, L"QuestLHSync", h1, col::text);
-  p.Text(48 + tw + 14, 50, L"by CreoleVR", h2, col::faint);
-  p.Text(50, 88, L"Lighthouse tracking aligned to your headset, from its own cameras", small, col::dim);
-  std::wstring title, sub;
+  int tw = p.Text(48, 34, "QuestLHSync", h1, col::text);
+  p.Text(48 + tw + 14, 50, "by CreoleVR", h2, col::faint);
+  p.Text(50, 88, "Lighthouse tracking aligned to your headset, from its own cameras", small, col::dim);
+  std::string title, sub;
   uint32_t sc;
   StateText(s, stale, title, sub, sc);
   {
-    Font pill(22, FW_SEMIBOLD, L"Segoe UI Semibold");
-    HGDIOBJ of = SelectObject(cv.dc, pill.f);
-    SIZE sz;
-    GetTextExtentPoint32W(cv.dc, title.c_str(), (int)title.size(), &sz);
-    SelectObject(cv.dc, of);
-    int tw = sz.cx / SS, pw = tw + 64, px = W - 48 - pw;
+    Face pill(22, true, false);
+    int tw = p.TextWidth(title, pill), pw = tw + 64, px = W - 48 - pw;
     p.Rect(px, 40, pw, 48, col::card2, 24);
     p.Dot(px + 26, 64, 7, sc);
     p.Text(px + 44, 50, title, pill, col::text);
@@ -216,79 +358,79 @@ static void Draw(Canvas &cv, Page &pg, const QlhsStatus &s, bool stale) {
   int x1 = 48, x2 = x1 + cw + gap, x3 = x2 + cw + gap;
   for (int x : {x1, x2, x3}) p.Rect(x, top, cw, ch, col::card, 14);
 
-  auto row = [&](int x, int y, const wchar_t *k, const std::wstring &v, uint32_t vc = col::text) {
+  auto row = [&](int x, int y, const char *k, const std::string &v, uint32_t vc = col::text) {
     p.Text(x + 22, y, k, small, col::dim);
     p.Text(x + cw - 22, y, v, small, vc, 2, cw - 150);
   };
 
   // headset card
-  p.Text(x1 + 22, top + 18, L"HEADSET", label, col::faint);
-  p.Text(x1 + 22, top + 44, s.headset[0] ? Wide(s.headset) : L"—", big, col::text, 0, cw - 44);
-  row(x1, top + 100, L"Address", s.headset_addr[0] ? Wide(s.headset_addr) : L"—");
-  row(x1, top + 134, L"Cameras", s.cam_fps > 0.5 ? F(L"%.0f frames/s", s.cam_fps) : L"—",
+  p.Text(x1 + 22, top + 18, "HEADSET", label, col::faint);
+  p.Text(x1 + 22, top + 44, s.headset[0] ? s.headset : "—", big, col::text, 0, cw - 44);
+  row(x1, top + 100, "Address", s.headset_addr[0] ? s.headset_addr : "—");
+  row(x1, top + 134, "Cameras", s.cam_fps > 0.5 ? Fmt("%.0f frames/s", s.cam_fps) : "—",
       s.cam_fps > 0.5 || s.state < QLHS_NO_CAMERAS ? col::text : col::red);
-  row(x1, top + 168, L"Round trip", s.rtt_ms > 0 ? F(L"%.1f ms", s.rtt_ms) : L"—");
-  row(x1, top + 202, L"Streamer", s.hmd_system[0] ? Wide(s.hmd_system) : L"—");
-  row(x1, top + 236, L"Pose timing",
-      s.headset_addr[0] ? F(L"%.1f ms %s", s.expo_ms, s.expo_learned ? L"(learned)" : L"(learning)") : L"—",
+  row(x1, top + 168, "Round trip", s.rtt_ms > 0 ? Fmt("%.1f ms", s.rtt_ms) : "—");
+  row(x1, top + 202, "Streamer", s.hmd_system[0] ? s.hmd_system : "—");
+  row(x1, top + 236, "Pose timing",
+      s.headset_addr[0] ? Fmt("%.1f ms %s", s.expo_ms, s.expo_learned ? "(learned)" : "(learning)") : "—",
       s.expo_learned || !s.headset_addr[0] ? col::text : col::amber);
-  row(x1, top + 270, L"Bright spots", s.cam_fps > 0.5 ? F(L"%.0f/s, %.0f/s used", s.spot_rate, s.sight_rate) : L"—",
+  row(x1, top + 270, "Bright spots", s.cam_fps > 0.5 ? Fmt("%.0f/s, %.0f/s used", s.spot_rate, s.sight_rate) : "—",
       s.state == QLHS_ACQUIRING && s.sight_rate < 0.5 ? col::amber : col::text);
 
   // base stations card
   bool has = s.locked || s.nfit > 0 || s.yaw_deg != 0;  // an alignment: sightings belong to a station
-  p.Text(x2 + 22, top + 18, L"BASE STATIONS", label, col::faint);
+  p.Text(x2 + 22, top + 18, "BASE STATIONS", label, col::faint);
   if (s.nst == 0) {
-    p.Text(x2 + 22, top + 52, L"None in SteamVR yet", body, col::dim);
-    p.Text(x2 + 22, top + 84, L"They show up while a tracker or", small, col::faint);
-    p.Text(x2 + 22, top + 108, L"controller is switched on.", small, col::faint);
+    p.Text(x2 + 22, top + 52, "None in SteamVR yet", body, col::dim);
+    p.Text(x2 + 22, top + 84, "They show up while a tracker or", small, col::faint);
+    p.Text(x2 + 22, top + 108, "controller is switched on.", small, col::faint);
   }
   for (int i = 0; i < std::min(s.nst, 4); i++) {
     const QlhsStation &st = s.st[i];
     int y = top + 50 + i * 60;
     bool fresh = st.last_seen >= 0 && st.last_seen < 15;
     p.Dot(x2 + 30, y + 15, 6, fresh ? col::green : st.last_seen >= 0 ? col::amber : col::faint);
-    p.Text(x2 + 46, y, Wide(st.serial), body, col::text, 0, cw - 150);
-    std::wstring role = st.anchor ? L"anchor" : st.measured ? L"measured" : L"";
+    p.Text(x2 + 46, y, st.serial, body, col::text, 0, cw - 150);
+    std::string role = st.anchor ? "anchor" : st.measured ? "measured" : "";
     if (!role.empty()) p.Text(x2 + cw - 22, y + 3, role, small, col::blue, 2);
-    std::wstring info = L"seen " + Ago(st.last_seen);
-    if (has) info += F(L"  ·  %d sightings", st.support);
-    if (st.dist > 0) info += F(L"  ·  %.1f m", st.dist);
+    std::string info = "seen " + Ago(st.last_seen);
+    if (has) info += Fmt("  ·  %d sightings", st.support);
+    if (st.dist > 0) info += Fmt("  ·  %.1f m", st.dist);
     p.Text(x2 + 46, y + 28, info, small, col::dim, 0, cw - 68);
   }
 
   // alignment card
-  p.Text(x3 + 22, top + 18, L"ALIGNMENT", label, col::faint);
-  p.Text(x3 + 22, top + 44, has ? F(L"%.2f°", s.med_deg >= 0 ? s.med_deg : 0.0) : L"—", big,
+  p.Text(x3 + 22, top + 18, "ALIGNMENT", label, col::faint);
+  p.Text(x3 + 22, top + 44, has ? Fmt("%.2f°", s.med_deg >= 0 ? s.med_deg : 0.0) : "—", big,
          s.med_deg >= 0 && s.med_deg < 0.3 ? col::green : col::text);
-  if (has) p.Text(x3 + 22 + 110, top + 56, L"median sighting error", small, col::dim);
-  row(x3, top + 100, L"Yaw", has ? F(L"%+.2f°", s.yaw_deg) : L"—");
-  row(x3, top + 134, L"Offset", has ? F(L"%.2f, %.2f, %.2f m", s.t[0], s.t[1], s.t[2]) : L"—");
-  row(x3, top + 168, L"Sightings used", has ? F(L"%d", s.nfit) : L"—");
-  row(x3, top + 202, L"Since acquired", s.locked_for >= 0 ? Dur(s.locked_for) : L"—");
-  row(x3, top + 236, L"Settling", s.lag_cm > 0.05 ? F(L"%.1f cm to go", s.lag_cm) : has ? L"done" : L"—");
+  if (has) p.Text(x3 + 22 + 110, top + 56, "median sighting error", small, col::dim);
+  row(x3, top + 100, "Yaw", has ? Fmt("%+.2f°", s.yaw_deg) : "—");
+  row(x3, top + 134, "Offset", has ? Fmt("%.2f, %.2f, %.2f m", s.t[0], s.t[1], s.t[2]) : "—");
+  row(x3, top + 168, "Sightings used", has ? Fmt("%d", s.nfit) : "—");
+  row(x3, top + 202, "Since acquired", s.locked_for >= 0 ? Dur(s.locked_for) : "—");
+  row(x3, top + 236, "Settling", s.lag_cm > 0.05 ? Fmt("%.1f cm to go", s.lag_cm) : has ? "done" : "—");
 
   // log
   int ly = top + ch + 20, lh = 150;
   p.Rect(48, ly, W - 96, lh, col::card, 14);
-  p.Text(70, ly + 16, L"LOG", label, col::faint);
+  p.Text(70, ly + 16, "LOG", label, col::faint);
   uint32_t n = s.nlog;
   int shown = 0;
   for (uint32_t i = 0; i < 5 && i < n; i++) {
     uint32_t k = n - 1 - i;
-    p.Text(70, ly + 44 + 20 * i, Wide(s.log[k % 8]), mono, i == 0 ? col::text : col::dim, 0, W - 150);
+    p.Text(70, ly + 44 + 20 * i, s.log[k % 8], mono, i == 0 ? col::text : col::dim, 0, W - 150);
     shown++;
   }
-  if (!shown) p.Text(70, ly + 44, L"—", mono, col::dim);
+  if (!shown) p.Text(70, ly + 44, "—", mono, col::dim);
 
   // buttons
   pg.buttons.clear();
   int by = H - 66, bh = 46;
   pg.buttons.push_back({48, by, 240, bh, s.paused ? QLHS_CMD_RESUME : QLHS_CMD_PAUSE,
-                        s.paused ? L"Resume corrections" : L"Pause corrections", s.paused != 0});
+                        s.paused ? "Resume corrections" : "Pause corrections", s.paused != 0});
   pg.buttons.push_back({304, by, 210, bh, s.recording ? QLHS_CMD_RECORD_OFF : QLHS_CMD_RECORD_ON,
-                        s.recording ? L"Stop recording" : L"Record session", false});
-  pg.buttons.push_back({530, by, 240, bh, QLHS_CMD_RECALIBRATE, L"Force recalibrate", false});
+                        s.recording ? "Stop recording" : "Record session", false});
+  pg.buttons.push_back({530, by, 240, bh, QLHS_CMD_RECALIBRATE, "Force recalibrate", false});
   for (size_t i = 0; i < pg.buttons.size(); i++) {
     auto &b = pg.buttons[i];
     bool hov = (int)i == pg.hover;
@@ -297,7 +439,7 @@ static void Draw(Canvas &cv, Page &pg, const QlhsStatus &s, bool stale) {
     if (b.cmd == QLHS_CMD_RECORD_OFF) p.Dot(b.x + 26, b.y + bh / 2, 6, col::red);
     p.Text(b.x + b.w / 2 + (b.cmd == QLHS_CMD_RECORD_OFF ? 10 : 0), b.y + 11, b.label, h2, col::text, 1);
   }
-  p.Text(W - 48, by + 14, L"Settings: steamvr.vrsettings → driver_questlhsync", small, col::faint, 2);
+  p.Text(W - 48, by + 14, "Settings: steamvr.vrsettings → driver_questlhsync", small, col::faint, 2);
 }
 
 // 2x2 box filter + BGRX -> RGBA (alpha 255)
@@ -308,7 +450,7 @@ static void Downsample(const Canvas &big, std::vector<uint8_t> &rgba) {
       unsigned r = 0, g = 0, b = 0;
       for (int dy = 0; dy < SS; dy++)
         for (int dx = 0; dx < SS; dx++) {
-          uint32_t v = big.px[(size_t)(y * SS + dy) * big.w + x * SS + dx];
+          uint32_t v = big.px[(size_t)(y * SS + dy) * big.stride + x * SS + dx];
           r += (v >> 16) & 255; g += (v >> 8) & 255; b += v & 255;
         }
       uint8_t *o = &rgba[((size_t)y * W + x) * 4];
@@ -326,14 +468,9 @@ static void DrawIcon(std::vector<uint8_t> &rgba, int N) {
   p.Rect(S(54), S(66), S(70), S(70), col::text, S(18));      // base station
   p.Dot(S(89), S(101), S(20), col::bg);
   p.Dot(S(89), S(101), S(10), col::blue);
-  HPEN pen = CreatePen(PS_SOLID, S(8) * SS, C(col::blue));
-  HGDIOBJ op = SelectObject(cv.dc, pen);
-  for (int i = 0; i < 3; i++) {  // laser lines
-    MoveToEx(cv.dc, S(118) * SS, S(112 + i * 14) * SS, nullptr);
-    LineTo(cv.dc, S(170) * SS, S(140 + i * 18) * SS);
-  }
-  SelectObject(cv.dc, op);
-  DeleteObject(pen);
+  p.Line(S(118), S(112), S(170), S(140), col::blue, S(8));   // laser lines
+  p.Line(S(118), S(126), S(170), S(158), col::blue, S(8));
+  p.Line(S(118), S(140), S(170), S(176), col::blue, S(8));
   p.Rect(S(140), S(150), S(86), S(52), col::green, S(20));   // headset visor
   p.Dot(S(166), S(176), S(9), col::bg);
   p.Dot(S(200), S(176), S(9), col::bg);
@@ -343,7 +480,7 @@ static void DrawIcon(std::vector<uint8_t> &rgba, int N) {
       unsigned r = 0, g = 0, b = 0;
       for (int dy = 0; dy < SS; dy++)
         for (int dx = 0; dx < SS; dx++) {
-          uint32_t v = cv.px[(size_t)(y * SS + dy) * cv.w + x * SS + dx];
+          uint32_t v = cv.px[(size_t)(y * SS + dy) * cv.stride + x * SS + dx];
           r += (v >> 16) & 255; g += (v >> 8) & 255; b += v & 255;
         }
       uint8_t *o = &rgba[((size_t)y * N + x) * 4];
@@ -436,9 +573,10 @@ static QlhsStatus Sample(const char *kind) {
   return s;
 }
 
-// ---------------------------------------------------------------- main
+// ---------------------------------------------------------------- the driver's status, in shared memory
 static QlhsStatus *g_shm;
 
+#ifdef _WIN32
 static bool ReadStatus(QlhsStatus &out) {
   if (!g_shm) {
     HANDLE m = OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, QLHS_SHM_NAME);
@@ -463,9 +601,37 @@ static void SendCmd(int cmd) {
   MemoryBarrier();
   InterlockedIncrement((volatile LONG *)&g_shm->cmd_seq);
 }
+#else
+static bool ReadStatus(QlhsStatus &out) {
+  if (!g_shm) {
+    char name[64];
+    snprintf(name, sizeof name, QLHS_SHM_NAME_FMT, (int)getuid());
+    int fd = shm_open(name, O_RDWR | O_CLOEXEC, 0);
+    if (fd < 0) return false;
+    void *p = mmap(nullptr, sizeof(QlhsStatus), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    close(fd);  // the mapping keeps it
+    if (p == MAP_FAILED) return false;
+    g_shm = (QlhsStatus *)p;
+  }
+  for (int i = 0; i < 100; i++) {
+    int32_t s = g_shm->seq;
+    if (s & 1) { std::this_thread::yield(); continue; }
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    memcpy(&out, (const void *)g_shm, sizeof out);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (g_shm->seq == s) return out.magic == QLHS_MAGIC && out.version == QLHS_VERSION;
+  }
+  return false;
+}
 
-// ---------------------------------------------------------------- desktop window: the same page, scaled to fit
-static Canvas *g_page;
+static void SendCmd(int cmd) {
+  if (!g_shm) return;
+  g_shm->cmd = cmd;
+  __atomic_add_fetch(&g_shm->cmd_seq, 1, __ATOMIC_SEQ_CST);
+}
+#endif
+
+// ---------------------------------------------------------------- the page's state, and where its buttons are
 static Page *g_pg;
 static bool g_dirty = true, g_ui = false;  // g_ui: hover/click, redraw now
 static int g_down = -1;
@@ -477,6 +643,10 @@ static int HitAt(float mx, float my) {
   }
   return -1;
 }
+
+#ifdef _WIN32
+// ---------------------------------------------------------------- desktop window: the same page, scaled to fit
+static Canvas *g_page;
 
 static int WinHit(HWND h, LPARAM l) {
   RECT r;
@@ -764,3 +934,205 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
   ReleaseMutex(mutex);
   return 0;
 }
+
+#else
+// ---------------------------------------------------------------- Linux: an X11 window with the same page
+static uint64_t NowMs() {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+
+// vrserver running, as the process scan does on Windows
+static bool ServerUp() {
+  DIR *d = opendir("/proc");
+  if (!d) return true;
+  bool up = false;
+  while (dirent *e = readdir(d)) {
+    if (e->d_name[0] < '0' || e->d_name[0] > '9') continue;
+    char p[300], name[32];
+    snprintf(p, sizeof p, "/proc/%s/comm", e->d_name);
+    if (FILE *f = fopen(p, "r")) {
+      if (fgets(name, sizeof name, f) && !strcmp(name, "vrserver\n")) up = true;
+      fclose(f);
+    }
+    if (up) break;
+  }
+  closedir(d);
+  return up;
+}
+
+struct XWin {
+  Display *dpy = nullptr;
+  Window w = 0;
+  cairo_surface_t *xs = nullptr;
+  cairo_t *cr = nullptr;
+  Atom del = 0;
+  Cursor hand = 0, arrow = 0;
+  int cw = 0, ch = 0;
+  bool mapped = false;
+
+  bool Open() {
+    dpy = XOpenDisplay(nullptr);
+    if (!dpy) return false;
+    int s = DefaultScreen(dpy);
+    XSetWindowAttributes wa{};
+    wa.event_mask = ExposureMask | StructureNotifyMask | ButtonPressMask | ButtonReleaseMask | PointerMotionMask;
+    w = XCreateWindow(dpy, RootWindow(dpy, s), 0, 0, W * 3 / 4, H * 3 / 4, 0, DefaultDepth(dpy, s), InputOutput,
+                      DefaultVisual(dpy, s), CWEventMask, &wa);
+    XStoreName(dpy, w, "QuestLHSync by CreoleVR");
+    del = XInternAtom(dpy, "WM_DELETE_WINDOW", False);
+    XSetWMProtocols(dpy, w, &del, 1);
+    XSizeHints *sh = XAllocSizeHints();
+    sh->flags = PMinSize;
+    sh->min_width = W / 4;
+    sh->min_height = H / 4;
+    XSetWMNormalHints(dpy, w, sh);
+    XFree(sh);
+    Icon();
+    hand = XCreateFontCursor(dpy, XC_hand2);
+    arrow = XCreateFontCursor(dpy, XC_left_ptr);
+    xs = cairo_xlib_surface_create(dpy, w, DefaultVisual(dpy, s), W * 3 / 4, H * 3 / 4);
+    cr = cairo_create(xs);
+    XMapWindow(dpy, w);
+    mapped = true;
+    return true;
+  }
+
+  // the taskbar icon: the dashboard thumbnail's drawing
+  void Icon() {
+    std::vector<uint8_t> rgba;
+    DrawIcon(rgba, 64);
+    std::vector<uint32_t> px{64, 64};
+    for (size_t i = 0; i < 64 * 64; i++)
+      px.push_back(0xFF000000u | ((uint32_t)rgba[i * 4] << 16) | ((uint32_t)rgba[i * 4 + 1] << 8) | rgba[i * 4 + 2]);
+    XChangeProperty(dpy, w, XInternAtom(dpy, "_NET_WM_ICON", False), XA_CARDINAL, 32, PropModeReplace,
+                    (const unsigned char *)px.data(), (int)px.size());
+  }
+
+  void Events() {
+    while (XPending(dpy)) {
+      XEvent ev;
+      XNextEvent(dpy, &ev);
+      switch (ev.type) {
+        case Expose: g_dirty = true; break;
+        case ConfigureNotify:
+          cw = ev.xconfigure.width;
+          ch = ev.xconfigure.height;
+          cairo_xlib_surface_set_size(xs, cw, ch);
+          g_dirty = true;
+          break;
+        case ClientMessage:
+          if ((Atom)ev.xclient.data.l[0] == del) {  // close: the window hides, the app stays for the next session
+            XUnmapWindow(dpy, w);
+            mapped = false;
+          }
+          break;
+        case MotionNotify: {
+          int hit = Hit(ev.xmotion.x, ev.xmotion.y);
+          if (hit != g_pg->hover) { g_pg->hover = hit; g_ui = true; }
+          XDefineCursor(dpy, w, hit >= 0 ? hand : arrow);
+          break;
+        }
+        case ButtonPress: g_down = Hit(ev.xbutton.x, ev.xbutton.y); break;
+        case ButtonRelease: {
+          int hit = Hit(ev.xbutton.x, ev.xbutton.y);
+          if (hit >= 0 && hit == g_down) { SendCmd(g_pg->buttons[hit].cmd); g_ui = true; }
+          g_down = -1;
+          break;
+        }
+      }
+    }
+  }
+
+  // window coordinates to page coordinates: the page is letterboxed into the window
+  int Hit(int mx, int my) {
+    if (cw <= 0 || ch <= 0) return -1;
+    double s = std::min(cw / (double)W, ch / (double)H);
+    return HitAt((mx - (cw - W * s) / 2) / s, (my - (ch - H * s) / 2) / s);
+  }
+
+  void Paint(const std::vector<uint8_t> &rgba) {
+    if (!mapped) return;
+    XWindowAttributes wa;  // the size, whether or not a ConfigureNotify arrived (a WM-less server sends none)
+    if (XGetWindowAttributes(dpy, w, &wa) && (wa.width != cw || wa.height != ch)) {
+      cw = wa.width;
+      ch = wa.height;
+      cairo_xlib_surface_set_size(xs, cw, ch);
+    }
+    if (cw <= 0 || ch <= 0) return;
+    std::vector<uint32_t> argb((size_t)W * H);  // cairo wants ARGB words, the downsample gives bytes
+    for (size_t i = 0; i < argb.size(); i++)
+      argb[i] = 0xFF000000u | ((uint32_t)rgba[i * 4] << 16) | ((uint32_t)rgba[i * 4 + 1] << 8) | rgba[i * 4 + 2];
+    cairo_surface_t *src =
+        cairo_image_surface_create_for_data((unsigned char *)argb.data(), CAIRO_FORMAT_ARGB32, W, H, W * 4);
+    cairo_set_source_rgba(cr, ((col::bg >> 16) & 255) / 255.0, ((col::bg >> 8) & 255) / 255.0, (col::bg & 255) / 255.0, 1);
+    cairo_paint(cr);
+    double s = std::min(cw / (double)W, ch / (double)H);
+    cairo_save(cr);
+    cairo_translate(cr, (cw - W * s) / 2, (ch - H * s) / 2);
+    cairo_scale(cr, s, s);
+    cairo_set_source_surface(cr, src, 0, 0);
+    cairo_paint(cr);
+    cairo_restore(cr);
+    cairo_surface_destroy(src);
+    cairo_surface_flush(xs);
+    XFlush(dpy);
+  }
+};
+
+int main(int argc, char **argv) {
+  if (argc >= 3 && !strcmp(argv[1], "--preview")) {
+    std::string path = argv[2], kind = argc >= 4 ? argv[3] : "locked";
+    Canvas big(W * SS, H * SS);
+    Page pg;
+    std::vector<uint8_t> rgba;
+    if (kind == "icon") {
+      DrawIcon(rgba, 256);
+      return WritePng(path.c_str(), rgba, 256, 256) ? 0 : 1;
+    }
+    Draw(big, pg, Sample(kind.c_str()), kind == "stale");
+    Downsample(big, rgba);
+    return WritePng(path.c_str(), rgba, W, H) ? 0 : 1;
+  }
+  char lock[192];  // one app at a time, as the mutex does on Windows
+  const char *rt = getenv("XDG_RUNTIME_DIR");
+  snprintf(lock, sizeof lock, "%s/questlhsync-overlay-%d.lock", rt && *rt ? rt : "/tmp", (int)getuid());
+  int lf = open(lock, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+  if (lf < 0 || flock(lf, LOCK_EX | LOCK_NB) != 0) return 0;
+  XWin win;
+  if (!win.Open()) return 0;  // no display: nowhere to show the page
+  Canvas big(W * SS, H * SS);
+  Page pg;
+  g_pg = &pg;
+  QlhsStatus st{}, prev{};
+  ReadStatus(st);
+  Draw(big, pg, st, false);
+  std::vector<uint8_t> rgba;
+  double last_upd = 0;
+  uint64_t now0 = NowMs(), last_change = now0, last_draw = 0, last_check = 0;
+  while (true) {
+    win.Events();
+    uint64_t now = NowMs();
+    if (now - last_check >= 1000) {  // also when vrserver crashed or was killed, with no Quit sent
+      last_check = now;
+      if (!ServerUp()) break;
+    }
+    bool have = ReadStatus(st);
+    if (!have) memset(&st, 0, sizeof st);
+    if (st.state == QLHS_WIRED) break;  // a wired headset: nothing to show
+    if (st.updated != last_upd) { last_upd = st.updated; last_change = now; }
+    bool stale = !have || now - last_change > 3000;
+    if (memcmp(&st, &prev, sizeof st)) { prev = st; g_dirty = true; }
+    if (win.mapped && (g_ui || ((g_dirty || now - last_draw > 1000) && now - last_draw >= 200))) {
+      Draw(big, pg, st, stale);
+      Downsample(big, rgba);
+      win.Paint(rgba);
+      last_draw = now;
+      g_dirty = g_ui = false;
+    }
+    pollfd p{ConnectionNumber(win.dpy), POLLIN, 0};
+    poll(&p, 1, 30);
+  }
+  return 0;
+}
+#endif

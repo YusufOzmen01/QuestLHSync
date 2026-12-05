@@ -6,6 +6,7 @@
 		"anyHmd" : false,
 		"record" : false,
 		"gravity" : true,
+		"gravityReader" : true,
 		"steadyStations" : true
 	}
 }

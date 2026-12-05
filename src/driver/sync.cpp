@@ -2864,7 +2864,12 @@ void Sync::Retime(double old_e, double new_e) {
 static std::string Join(const std::string &dir, const char *name) {
   if (dir.empty()) return name;
   char e = dir.back();
-  return dir + ((e == '\\' || e == '/') ? "" : "\\") + name;
+  if (e == '\\' || e == '/') return dir + name;
+#ifdef _WIN32
+  return dir + "\\" + name;
+#else
+  return dir + "/" + name;
+#endif
 }
 
 static StationsFile LoadStations(const std::string &dir) {

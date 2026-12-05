@@ -1,4 +1,6 @@
+#ifdef _WIN32
 #include <windows.h>
+#endif
 
 #include "relations.h"
 
@@ -6,11 +8,15 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <sstream>
 
-#include "MinHook.h"
 #include "json.h"
+#include "platform.h"
+#ifdef _WIN32
+#include "MinHook.h"
+#endif
 
 namespace {
 
@@ -22,6 +28,7 @@ constexpr size_t kKeepRel = 30;                     // the newest relationships 
 constexpr int kSayPerMin = 10;                      // log lines a minute at most
 constexpr uint64_t kSaveMs = 10000;                 // relations.json written at most this often
 
+#ifdef _WIN32
 // the relationship step's log line, and its arguments as it takes them: mov r13, r9 (the pose); mov r15d, r8d and
 // mov r12d, edx (the two stations' serials)
 const char kMoving[] = "Moving base %08X %.0fmm and %.1f deg because of relationship with %08X";
@@ -43,6 +50,7 @@ uint64_t Detour(void *self, uint64_t a, uint64_t b, const float *rel, uint64_t s
   }
   return g_orig(self, a, b, use ? avg : rel, s5, s6, s7, s8);
 }
+#endif
 
 std::string Fmt(const char *fmt, ...) {
   char buf[512];
@@ -91,6 +99,7 @@ Relations::Pose Relations::Mean(const std::vector<Pose> &v) {
 }
 
 void *Relations::Find(void *module, std::string &why) {
+#ifdef _WIN32
   auto *base = (uint8_t *)module;
   auto *dos = (IMAGE_DOS_HEADER *)base;
   auto *nt = (IMAGE_NT_HEADERS64 *)(base + dos->e_lfanew);
@@ -140,10 +149,16 @@ void *Relations::Find(void *module, std::string &why) {
     if (!memcmp(fn + k, kArgs, sizeof kArgs)) return fn;
   why = "its relationship step takes other arguments";
   return nullptr;
+#else
+  (void)module;
+  why = "no relationship step to hook on Linux";
+  return nullptr;
+#endif
 }
 
 bool Relations::Hook() {
   if (target_) return true;
+#ifdef _WIN32
   HMODULE mod = GetModuleHandleW(L"driver_lighthouse.dll");
   if (!mod) return false;
   std::string why;
@@ -166,10 +181,16 @@ bool Relations::Hook() {
   }
   log_(Fmt("base stations: SteamVR places them by the average of its measurements (%zu kept)", known));
   return true;
+#else
+  log_("base stations: no relationship averaging on Linux: placed as SteamVR places them");
+  return true;
+#endif
 }
 
 void Relations::Unhook() {
+#ifdef _WIN32
   if (target_) MH_DisableHook(target_);
+#endif
 }
 
 bool Relations::Average(uint32_t a, uint32_t b, const float rel[7], float out[7]) {
@@ -236,7 +257,7 @@ void Relations::Roll(uint64_t now) {
 }
 
 void Relations::Say(const std::string &s) {
-  Roll(GetTickCount64());
+  Roll(NowMs());
   if (say_n_ < kSayPerMin) {
     said_.push_back(s);
     say_n_++;
@@ -250,7 +271,7 @@ void Relations::Flush(bool now) {
   std::vector<std::string> said;
   {
     std::lock_guard<std::mutex> g(m_);
-    uint64_t t = GetTickCount64();
+    uint64_t t = NowMs();
     Roll(t);
     if (dirty_ && (now || t - saved_t_ >= kSaveMs)) {
       s = Json();
@@ -261,16 +282,20 @@ void Relations::Flush(bool now) {
   }
   for (auto &l : said) log_(l);
   if (s.empty()) return;
-  std::string path = dir_ + "\\relations.json", tmp = path + ".tmp";
+  std::string path = (std::filesystem::path(dir_) / "relations.json").string(), tmp = path + ".tmp";
   FILE *f = fopen(tmp.c_str(), "wb");
   if (!f) return;
   fwrite(s.data(), 1, s.size(), f);
   fclose(f);
+#ifdef _WIN32
   MoveFileExA(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING);
+#else
+  std::rename(tmp.c_str(), path.c_str());
+#endif
 }
 
 void Relations::Load() {
-  std::ifstream f(dir_ + "\\relations.json", std::ios::binary);
+  std::ifstream f((std::filesystem::path(dir_) / "relations.json").string(), std::ios::binary);
   if (!f) return;
   std::stringstream ss;
   ss << f.rdbuf();

@@ -40,6 +40,8 @@ class Gravity {
   ~Gravity() { Stop(); }
   void Stop();  // ends the reads (SteamVR closing); the rest stays callable
   void SetEnabled(bool on) { enabled_ = on; }
+  // reading the receivers' IMU (the reader threads): off = gravity levelling on, no reads at all
+  void SetReader(bool on) { reader_on_.store(on); }
   // recordings: each window and fit as a line (Sync::Rec), for replaying the fit offline
   using RecFn = std::function<void(double, const std::string &)>;
   void SetRecord(RecFn f) { rec_ = std::move(f); }
@@ -105,7 +107,7 @@ class Gravity {
   LogFn log_;
   RecFn rec_;
   bool live_;
-  std::atomic<bool> enabled_{true}, run_{true};
+  std::atomic<bool> enabled_{true}, run_{true}, reader_on_{true};
   std::thread worker_;
   std::string config_dir_;
   // shared: handed over to the worker under m_
@@ -149,7 +151,7 @@ class Gravity {
 
   void Worker();
   void ReadLoop(std::string receiver, Reader *r);
-  bool FindPath(const std::string &receiver, std::wstring &path);
+  bool FindPath(const std::string &receiver, std::string &path);
   bool LoadConfig(Dev &d);
   void Ingest(Rx &r, const ImuS &s);
   void MapClock(Rx &r);
